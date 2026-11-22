@@ -1,6 +1,7 @@
 """Leakage-free pre-tip feature scans and matchup contracts."""
 
 from src.features.config import assign_generic_guards
+from src.features.factors import team_factor_features
 from src.features.io import ridge_season_window, scan_history, scan_slate
 from src.features.pace import (
     ewma_pace,
@@ -16,6 +17,7 @@ from src.features.prep import (
     with_possession_facts,
 )
 from src.features.schema import FEATURE_COLUMNS, MatchupSlate, MatchupVector
+from src.features.spatial import team_spatial_features
 
 __all__ = [
     "FEATURE_COLUMNS",
@@ -30,6 +32,8 @@ __all__ = [
     "scan_history",
     "scan_slate",
     "shrink_pace",
+    "team_factor_features",
+    "team_spatial_features",
     "start_type_bucket",
     "team_game_spine",
     "team_pace_features",

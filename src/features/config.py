@@ -11,6 +11,8 @@ PACE_WINDOW_LONG = 15
 PACE_EWMA_HALF_LIFE = 10.0
 # 48 minutes. pace = 2880 * (poss + opp_poss) / (2 * competitive_seconds).
 REGULATION_SECONDS = 2880.0
+# Oliver TOV% denominator: FGA + 0.44*FTA + TOV.
+OLIVER_FTA_WEIGHT = 0.44
 
 # Most recent seasons that contain a game_date strictly before tip.
 RIDGE_SEASONS = 2
@@ -18,6 +20,9 @@ RIDGE_ALPHA = 10.0
 RIDGE_MIN_BUCKET_FGA = 10
 
 RIM_DISTANCE_FT = 4.0
+# Equal-weight mean of per-game rim frequency. Same length as the long pace window.
+RIM_WINDOW = PACE_WINDOW_LONG
+RIM_SHOT_TYPES = ("dunk", "layup")
 ALTITUDE_FT = 4000.0
 HCA_PRIOR_STRENGTH = 20
 REST_DAYS_CAP = 7
