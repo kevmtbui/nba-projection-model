@@ -1,6 +1,7 @@
 """Leakage-free pre-tip feature scans and matchup contracts."""
 
 from src.features.adjust import player_position_buckets, team_adjusted_efg
+from src.features.assemble import build_matchup_vectors
 from src.features.config import assign_generic_guards
 from src.features.context import matchup_context
 from src.features.factors import team_factor_features
@@ -29,6 +30,7 @@ __all__ = [
     "MatchupSlate",
     "MatchupVector",
     "assign_generic_guards",
+    "build_matchup_vectors",
     "crew_features",
     "ewma_pace",
     "expected_game_pace",
