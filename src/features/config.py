@@ -9,6 +9,8 @@ PACE_PRIOR_STRENGTH = 15
 PACE_WINDOW_SHORT = 10
 PACE_WINDOW_LONG = 15
 PACE_EWMA_HALF_LIFE = 10.0
+# 48 minutes. pace = 2880 * (poss + opp_poss) / (2 * competitive_seconds).
+REGULATION_SECONDS = 2880.0
 
 # Most recent seasons that contain a game_date strictly before tip.
 RIDGE_SEASONS = 2
