@@ -1,5 +1,6 @@
 """Leakage-free pre-tip feature scans and matchup contracts."""
 
+from src.features.adjust import player_position_buckets, team_adjusted_efg
 from src.features.config import assign_generic_guards
 from src.features.factors import team_factor_features
 from src.features.io import ridge_season_window, scan_history, scan_slate
@@ -27,11 +28,13 @@ __all__ = [
     "ewma_pace",
     "expected_game_pace",
     "parse_clock_seconds",
+    "player_position_buckets",
     "possession_duration_seconds",
     "ridge_season_window",
     "scan_history",
     "scan_slate",
     "shrink_pace",
+    "team_adjusted_efg",
     "team_factor_features",
     "team_spatial_features",
     "start_type_bucket",
