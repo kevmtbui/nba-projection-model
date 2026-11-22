@@ -1,0 +1,70 @@
+"""Phase 2 windows, shrinkage strengths, and positional bucket rules."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+# k in (n * pace_ewma + k * prior) / (n + k); equal blend at 15 season games.
+PACE_PRIOR_STRENGTH = 15
+PACE_WINDOW_SHORT = 10
+PACE_WINDOW_LONG = 15
+PACE_EWMA_HALF_LIFE = 10.0
+
+# Most recent seasons that contain a game_date strictly before tip.
+RIDGE_SEASONS = 2
+RIDGE_ALPHA = 10.0
+RIDGE_MIN_BUCKET_FGA = 10
+
+RIM_DISTANCE_FT = 4.0
+ALTITUDE_FT = 4000.0
+HCA_PRIOR_STRENGTH = 20
+REST_DAYS_CAP = 7
+
+USAGE_REDIST_GAMMA = 1.3
+TS_SLOPE = -0.15
+TS_QUAD = -0.50
+ROTATION_MINUTES = 15.0
+
+POSITION_BUCKETS = ("PG", "SG", "Wing", "Big")
+FEATURE_SEASON_TYPES = ("Regular Season", "Playoffs")
+
+# Outcomes are known only after tip; history scans drop them.
+HISTORY_DROP_COLUMNS = ("home_score", "away_score", "ingested_at")
+
+SLATE_IDENTITY_COLUMNS = (
+    "game_id",
+    "season",
+    "season_type",
+    "home_team_id",
+    "away_team_id",
+    "home_team_tricode",
+    "away_team_tricode",
+    "arena",
+)
+
+LAKE_ENTITIES = ("games", "possessions", "boxscores", "tracking")
+
+
+def assign_generic_guards(
+    guards: Sequence[tuple[int, float | None]],
+) -> dict[int, str]:
+    """Map generic G player ids to PG/SG.
+
+    The single highest assist-rate guard is PG. Every remaining generic G,
+    including a third guard, is SG.
+    """
+    if not guards:
+        return {}
+    # Missing assist rate ranks last. Equal rates: lower player_id is PG.
+    ordered = sorted(
+        guards,
+        key=lambda item: (
+            -(item[1] if item[1] is not None else float("-inf")),
+            item[0],
+        ),
+    )
+    point_guard_id = ordered[0][0]
+    return {
+        player_id: "PG" if player_id == point_guard_id else "SG"
+        for player_id, _rate in guards
+    }
