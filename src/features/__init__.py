@@ -5,6 +5,7 @@ from src.features.config import assign_generic_guards
 from src.features.context import matchup_context
 from src.features.factors import team_factor_features
 from src.features.io import ridge_season_window, scan_history, scan_slate
+from src.features.officials import crew_features
 from src.features.pace import (
     ewma_pace,
     expected_game_pace,
@@ -19,6 +20,7 @@ from src.features.prep import (
     with_possession_facts,
 )
 from src.features.reference import home_arena, lookup_arena
+from src.features.roster import roster_features
 from src.features.schema import FEATURE_COLUMNS, MatchupSlate, MatchupVector
 from src.features.spatial import team_spatial_features
 
@@ -27,6 +29,7 @@ __all__ = [
     "MatchupSlate",
     "MatchupVector",
     "assign_generic_guards",
+    "crew_features",
     "ewma_pace",
     "expected_game_pace",
     "home_arena",
@@ -36,6 +39,7 @@ __all__ = [
     "player_position_buckets",
     "possession_duration_seconds",
     "ridge_season_window",
+    "roster_features",
     "scan_history",
     "scan_slate",
     "shrink_pace",
