@@ -1,6 +1,6 @@
 # nba-projection-model
 
-Local lakehouse and pre-tip feature builder for NBA games. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` then turns that history into one 90-length vector per game on a slate date.
+Local lakehouse, pre-tip feature builder, and Monte Carlo simulator for NBA games. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions.
 
 ## layout
 
@@ -12,6 +12,8 @@ src/
   storage/          parquet_writer, duckdb_store
   features/         io, prep, pace, factors, spatial, adjust, context,
                     officials, roster, reference, assemble, schema, config
+  simulation/       config, schema, priors, parameters, scoring, players,
+                    distributions, engine
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -28,6 +30,10 @@ tests/
   test_features_officials.py
   test_features_roster.py
   test_features_acceptance.py
+  test_simulation_parameters.py
+  test_simulation_scoring.py
+  test_simulation_players.py
+  test_simulation_acceptance.py
 data/               gitignored
   nba.duckdb
   parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
@@ -36,7 +42,7 @@ data/               gitignored
 
 ## setup
 
-Python 3.11–3.13. `.python-version` is 3.13.
+Python 3.11-3.13. `.python-version` is 3.13.
 
 ```bash
 uv venv --python 3.13
@@ -60,7 +66,7 @@ nba-ingest backfill --seasons 2022-23,2023-24,2024-25
 nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median < 50ms
 ```
 
-`backfill` loads Regular Season games only. Default rate limit is 1.5 requests/second, concurrency 2. Possessions are tagged garbage time when the period is 4 or later and the margin is over 20; win probability outside 5–95% (and any garbage-time possession) is low leverage. Both flags are dropped from the team-metrics query and from feature rates.
+`backfill` loads Regular Season games only. Default rate limit is 1.5 requests/second, concurrency 2. Possessions are tagged garbage time when the period is 4 or later and the margin is over 20; win probability outside 5-95% (and any garbage-time possession) is low leverage. Both flags are dropped from the team-metrics query and from feature rates.
 
 `seed-synthetic` writes the same possession partitions without hitting the API. Use it to exercise `verify-latency` offline.
 
@@ -94,12 +100,36 @@ Context is rest (capped at 7 days), back-to-back, three-in-four, haversine miles
 - injuries parquet: `team_id`, `player_id`, `game_date`, `status`. `status == out` redistributes that player's usage. `usage_lost`, `ts_delta`, and `pm100_removed` are 0 when the file is missing or nobody is out.
 - officials parquet: `game_id`, `official_id`. Crew foul rate, free-throw-rate delta, pace delta, and home-bias residual are null when the file is missing.
 
+## simulation
+
+```bash
+python -c "
+from datetime import date
+from src.features import build_matchup_vectors
+from src.simulation import simulate_slate
+from src.storage import ParquetLake
+
+lake = ParquetLake()
+slate = build_matchup_vectors(date(2024, 11, 20), lake=lake)
+sims = simulate_slate(slate, lake=lake, n_sims=10_000, seed=0)
+print(sims.target_date, len(sims.games))
+"
+```
+
+`simulate_matchup(matchup, *, lake, target_date, injuries=None, n_sims=10_000, seed=0)` returns one `GameSimulation`. `simulate_slate(slate, *, lake, injuries=None, n_sims=10_000, seed=0)` returns a `SlateSimulation`: `target_date` and `games` keyed by 10-digit game id. Each slate game uses `seed + int(game_id)`.
+
+`load_player_table(lake, matchup, target_date, injuries=None)` is the season-to-date rotation. `prepare_game(matchup, players=None, baseline=None)` turns a matchup into finite pace and offensive ratings. `run_game(params, *, n_sims=10_000, seed=0)` draws the games. `summarize(draws)` returns the `GameSimulation` and does not keep the raw draws.
+
+Null rates shrink to the league prior. `n = 0` returns the prior. Pace is clipped to 88-112. With no finite factors, pace is 100 and both offensive ratings are 110. A missing injury or officials file leaves the usage adjustment at 0 and the crew adjustment at 0. An empty rotation returns `players = []`.
+
+`GameSimulation` holds `game_id`, `n_sims`, `seed`, `margin`, `total`, `home_total`, `away_total`, and `players`. Margin has `mean`, `quantiles`, `median_home_margin`, `fair_home_spread` (the negation of that median), `home_win_prob`, `away_win_prob`, `tie_prob`, `margin_points`, and `margin_pmf`. The total has `mean`, `quantiles`, `total_points`, and `over_prob`, where `over_prob[i]` is P(total >= `total_points[i]`). Each team total has `side`, `mean`, `quantiles`, `points`, and `pmf`. Each player has `player_id`, `team_id`, `player_name`, and `points`, `rebounds`, `assists`, `fg3m`, `pra`, `minutes`. Those six are a `mean` plus `quantiles`. The grid is 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95. `quantiles.q` and `quantiles.value` are the same length.
+
 ## tests
 
 ```bash
 pytest
 ```
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms.
 
-Monte Carlo simulation and market de-vigging are next.
+Market de-vigging is next.
