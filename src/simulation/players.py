@@ -1,0 +1,307 @@
+"""Gaussian-copula minutes and box-score allocation.
+
+Latents are minutes, points, rebounds, assists, and 3PM. A league correlation
+plus one within-team factor sets the joint draw. Minutes are lognormal, then
+cut for blowouts and fouls. Counting stats are minute-and-usage shares of the
+team pool, rounded so each draw sums to that pool.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.stats import multivariate_normal
+
+from src.features.config import OLIVER_FTA_WEIGHT, REGULATION_SECONDS
+from src.simulation.config import (
+    ASSIST_PER_FGM,
+    BLOWOUT_MARGIN,
+    BLOWOUT_STARTER_FLOOR,
+    BLOWOUT_STARTER_MINUTES_LOST,
+    FG_PCT_MAX,
+    FG_PCT_MIN,
+    LEAGUE_EFG,
+    LEAGUE_FG3_PCT,
+    LEAGUE_FOUL_RATE,
+    OT_SECONDS,
+    TEAM_FACTOR_CORR,
+    foul_minute_scale,
+)
+from src.simulation.parameters import GameParameters, SideParameters
+from src.simulation.scoring import ScoringDraws
+
+# Minutes, points, rebounds, assists, 3PM.
+LEAGUE_STAT_CORR = np.array(
+    [
+        [1.00, 0.70, 0.55, 0.50, 0.45],
+        [0.70, 1.00, 0.30, 0.45, 0.55],
+        [0.55, 0.30, 1.00, 0.10, 0.05],
+        [0.50, 0.45, 0.10, 1.00, 0.25],
+        [0.45, 0.55, 0.05, 0.25, 1.00],
+    ]
+)
+_MINUTES = 0
+_POINTS = 1
+_REBOUNDS = 2
+_ASSISTS = 3
+_FG3M = 4
+_MINUTES_LOG_SIGMA = 0.15
+_STAT_LOG_SIGMA = 0.25
+_REGULATION_MINUTES = REGULATION_SECONDS / 60.0
+_OT_MINUTES = OT_SECONDS / 60.0
+
+
+@dataclass(frozen=True)
+class PlayerDraws:
+    """Player box scores aligned to ``GameParameters.players``."""
+
+    player_id: np.ndarray
+    team_id: np.ndarray
+    minutes: np.ndarray
+    points: np.ndarray
+    rebounds: np.ndarray
+    assists: np.ndarray
+    fg3m: np.ndarray
+    fouls: np.ndarray
+    pra: np.ndarray
+
+
+def simulate_players(
+    params: GameParameters,
+    scoring: ScoringDraws,
+    rng: np.random.Generator,
+) -> PlayerDraws:
+    """Allocate one scoring batch onto the roster.
+
+    The generator draws the copula, the team factor, and the Poisson fouls,
+    in that order. An empty roster returns ``(n_sims, 0)`` count arrays.
+    """
+    n_sims = int(scoring.home_pts.shape[0])
+    roster = params.players
+    n_players = int(roster.shape[0])
+    if scoring.home_quarter_pts.shape != (n_sims, 4):
+        raise ValueError("quarter points must have shape (n_sims, 4)")
+    if n_players == 0:
+        return _empty_draws(n_sims)
+    latents = _copula(rng, n_sims, n_players, roster["team_id"], params.home_team_id)
+    minutes = _minutes(roster, latents, scoring, params)
+    fouls = rng.poisson(_foul_rate(roster, minutes, params))
+    minutes = minutes * foul_minute_scale(fouls)
+    minutes = minutes + _OT_MINUTES * scoring.ot_periods[:, None] * (minutes / _REGULATION_MINUTES)
+    points, rebounds, assists, fg3m = _allocate_box(params, scoring, roster, minutes, latents)
+    return PlayerDraws(
+        player_id=roster["player_id"].astype(np.int64, copy=True),
+        team_id=roster["team_id"].astype(np.int64, copy=True),
+        minutes=minutes,
+        points=points,
+        rebounds=rebounds,
+        assists=assists,
+        fg3m=fg3m,
+        fouls=fouls.astype(np.int64, copy=False),
+        pra=points + rebounds + assists,
+    )
+
+
+def largest_remainder(weights: np.ndarray, total: np.ndarray) -> np.ndarray:
+    """Hamilton allocation. Each row sums to ``total`` and stays non-negative."""
+    n_sims, n_players = weights.shape
+    total = np.asarray(total, dtype=np.int64)
+    counts = np.zeros((n_sims, n_players), dtype=np.int64)
+    if n_players == 0 or n_sims == 0:
+        return counts
+    mass = weights.sum(axis=1)
+    share = np.empty_like(weights, dtype=np.float64)
+    positive = mass > 0.0
+    share[positive] = weights[positive] / mass[positive, None]
+    share[~positive] = 1.0 / n_players
+    raw = share * np.maximum(total, 0)[:, None]
+    base = np.floor(raw).astype(np.int64)
+    frac = raw - base
+    index = np.arange(n_players)
+    order = np.argsort(-(frac - index * 1e-9), axis=1)
+    rank = np.empty_like(order)
+    rank[np.arange(n_sims)[:, None], order] = np.arange(n_players)
+    left = np.maximum(total, 0) - base.sum(axis=1)
+    extra = np.maximum(left, 0)
+    counts = base + (extra // n_players)[:, None]
+    counts += (rank < (extra % n_players)[:, None]).astype(np.int64)
+    over = counts.sum(axis=1) - np.maximum(total, 0)
+    key = frac - index * 1e-9
+    for _step in range(n_players):
+        if not np.any(over > 0):
+            break
+        masked = np.where(counts > 0, key, np.inf)
+        victim = np.argmin(masked, axis=1)
+        rows = np.flatnonzero(over > 0)
+        counts[rows, victim[rows]] -= 1
+        over[rows] -= 1
+    return counts
+
+
+def _copula(
+    rng: np.random.Generator,
+    n_sims: int,
+    n_players: int,
+    team_id: np.ndarray,
+    home_team_id: int,
+) -> np.ndarray:
+    count = n_sims * n_players
+    raw = multivariate_normal.rvs(
+        mean=np.zeros(5),
+        cov=LEAGUE_STAT_CORR,
+        size=count,
+        random_state=rng,
+    )
+    idio = np.asarray(raw, dtype=np.float64).reshape(count, 5).reshape(n_sims, n_players, 5)
+    home_factor = rng.standard_normal(n_sims)
+    away_factor = rng.standard_normal(n_sims)
+    home = team_id == home_team_id
+    factor = np.where(home[None, :], home_factor[:, None], away_factor[:, None])
+    shared = np.sqrt(TEAM_FACTOR_CORR)
+    residual = np.sqrt(1.0 - TEAM_FACTOR_CORR)
+    return shared * factor[:, :, None] + residual * idio
+
+
+def _minutes(
+    roster: np.ndarray,
+    latents: np.ndarray,
+    scoring: ScoringDraws,
+    params: GameParameters,
+) -> np.ndarray:
+    shock = latents[:, :, _MINUTES]
+    multiplier = np.exp(_MINUTES_LOG_SIGMA * shock - 0.5 * _MINUTES_LOG_SIGMA**2)
+    intended = np.clip(roster["mpg"] * multiplier, 0.0, _REGULATION_MINUTES)
+    margin = scoring.home_quarter_pts[:, :3].sum(axis=1) - scoring.away_quarter_pts[:, :3].sum(axis=1)
+    home = roster["team_id"] == params.home_team_id
+    starter = roster["is_starter"].astype(bool)
+    leading = ((margin > BLOWOUT_MARGIN)[:, None] & home & starter) | (
+        (margin < -BLOWOUT_MARGIN)[:, None] & ~home & starter
+    )
+    reduced = intended - BLOWOUT_STARTER_MINUTES_LOST
+    floored = np.maximum(reduced, np.minimum(intended, BLOWOUT_STARTER_FLOOR))
+    return np.where(leading, floored, intended)
+
+
+def _foul_rate(roster: np.ndarray, minutes: np.ndarray, params: GameParameters) -> np.ndarray:
+    crew = 1.0 if LEAGUE_FOUL_RATE <= 0.0 else params.crew_foul_rate / LEAGUE_FOUL_RATE
+    rate = roster["fouls_per_min"] * minutes * crew * params.crew_ftr_multiplier
+    return np.maximum(rate, 0.0)
+
+
+def _allocate_box(
+    params: GameParameters,
+    scoring: ScoringDraws,
+    roster: np.ndarray,
+    minutes: np.ndarray,
+    latents: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_sims, n_players = minutes.shape
+    points = np.zeros((n_sims, n_players), dtype=np.int64)
+    rebounds = np.zeros((n_sims, n_players), dtype=np.int64)
+    assists = np.zeros((n_sims, n_players), dtype=np.int64)
+    fg3m = np.zeros((n_sims, n_players), dtype=np.int64)
+    home = roster["team_id"] == params.home_team_id
+    away = roster["team_id"] == params.away_team_id
+    _assign_side(
+        points, rebounds, assists, fg3m,
+        home, minutes, roster["usage"], latents,
+        *_pools(params.home, params.away, scoring.home_poss, scoring.away_poss, scoring.home_pts),
+    )
+    _assign_side(
+        points, rebounds, assists, fg3m,
+        away, minutes, roster["usage"], latents,
+        *_pools(params.away, params.home, scoring.away_poss, scoring.home_poss, scoring.away_pts),
+    )
+    return points, rebounds, assists, fg3m
+
+
+def _assign_side(
+    points: np.ndarray,
+    rebounds: np.ndarray,
+    assists: np.ndarray,
+    fg3m: np.ndarray,
+    mask: np.ndarray,
+    minutes: np.ndarray,
+    usage: np.ndarray,
+    latents: np.ndarray,
+    point_pool: np.ndarray,
+    rebound_pool: np.ndarray,
+    assist_pool: np.ndarray,
+    fg3_pool: np.ndarray,
+) -> None:
+    if not np.any(mask):
+        return
+    points[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _POINTS)[:, mask], point_pool)
+    rebounds[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _REBOUNDS)[:, mask], rebound_pool)
+    assists[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _ASSISTS)[:, mask], assist_pool)
+    fg3m[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _FG3M)[:, mask], fg3_pool)
+
+
+def _share_weight(
+    minutes: np.ndarray,
+    usage: np.ndarray,
+    latents: np.ndarray,
+    stat: int,
+) -> np.ndarray:
+    shock = latents[:, :, stat]
+    multiplier = np.exp(_STAT_LOG_SIGMA * shock - 0.5 * _STAT_LOG_SIGMA**2)
+    return np.maximum(minutes, 0.0) * np.maximum(usage, 0.0) * multiplier
+
+
+def _pools(
+    side: SideParameters,
+    opponent: SideParameters,
+    poss: np.ndarray,
+    opp_poss: np.ndarray,
+    points: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    fg3_pct = _fg3_pct(side.efg)
+    fg_pct = _fg_pct(side.efg, side.three_par, fg3_pct)
+    opp_fg_pct = _fg_pct(opponent.efg, opponent.three_par, _fg3_pct(opponent.efg))
+    fga = _fga(poss, side.tov_pct, side.ftr)
+    opp_fga = _fga(opp_poss, opponent.tov_pct, opponent.ftr)
+    made = np.rint(np.maximum(fga, 0.0) * fg_pct).astype(np.int64)
+    threes = np.rint(np.maximum(fga, 0.0) * np.clip(side.three_par, 0.0, 1.0) * fg3_pct).astype(np.int64)
+    threes = np.minimum(np.maximum(threes, 0), np.maximum(points, 0) // 3)
+    misses = np.maximum(fga, 0.0) * (1.0 - fg_pct)
+    opp_misses = np.maximum(opp_fga, 0.0) * (1.0 - opp_fg_pct)
+    boards = misses * np.clip(side.oreb_pct, 0.0, 1.0) + opp_misses * np.clip(1.0 - opponent.oreb_pct, 0.0, 1.0)
+    rebounds = np.maximum(np.rint(boards).astype(np.int64), 0)
+    assists = np.maximum(np.rint(ASSIST_PER_FGM * np.maximum(made, 0)).astype(np.int64), 0)
+    return np.maximum(points, 0).astype(np.int64, copy=False), rebounds, assists, threes
+
+
+def _fga(poss: np.ndarray, tov_pct: float, ftr: float) -> np.ndarray:
+    tov = min(max(float(tov_pct), 0.0), 0.95)
+    free = max(float(ftr), 0.0)
+    return np.asarray(poss, dtype=np.float64) * (1.0 - tov) / (1.0 + OLIVER_FTA_WEIGHT * free)
+
+
+def _fg_pct(efg: float, three_par: float, fg3_pct: float) -> float:
+    raw = float(efg) - 0.5 * max(float(three_par), 0.0) * fg3_pct
+    return float(min(max(raw, FG_PCT_MIN), FG_PCT_MAX))
+
+
+def _fg3_pct(efg: float) -> float:
+    if LEAGUE_EFG <= 0.0:
+        return LEAGUE_FG3_PCT
+    scaled = LEAGUE_FG3_PCT * max(float(efg), 0.0) / LEAGUE_EFG
+    return float(min(max(scaled, 0.0), 0.60))
+
+
+def _empty_draws(n_sims: int) -> PlayerDraws:
+    empty_f = np.zeros((n_sims, 0), dtype=np.float64)
+    empty_i = np.zeros((n_sims, 0), dtype=np.int64)
+    ids = np.zeros(0, dtype=np.int64)
+    return PlayerDraws(
+        player_id=ids,
+        team_id=ids.copy(),
+        minutes=empty_f,
+        points=empty_i,
+        rebounds=empty_i.copy(),
+        assists=empty_i.copy(),
+        fg3m=empty_i.copy(),
+        fouls=empty_i.copy(),
+        pra=empty_i.copy(),
+    )

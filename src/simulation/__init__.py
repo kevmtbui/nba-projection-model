@@ -1,6 +1,7 @@
-"""Pre-tip parameters and the possession scoring kernel."""
+"""Pre-tip parameters, possession scoring, and player allocation."""
 
 from src.simulation.parameters import GameParameters, SideParameters, prepare_game, shrink
+from src.simulation.players import PlayerDraws, simulate_players
 from src.simulation.scoring import ScoringDraws, simulate_scoring
 from src.simulation.priors import (
     LeagueBaseline,
@@ -26,6 +27,7 @@ __all__ = [
     "GameSimulation",
     "LeagueBaseline",
     "MarginDistribution",
+    "PlayerDraws",
     "PlayerStatDistribution",
     "QuantileSet",
     "ScoringDraws",
@@ -41,5 +43,6 @@ __all__ = [
     "load_player_table",
     "prepare_game",
     "shrink",
+    "simulate_players",
     "simulate_scoring",
 ]
