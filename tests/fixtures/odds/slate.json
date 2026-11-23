@@ -1,0 +1,156 @@
+[
+  {
+    "id": "evt-phi-bos",
+    "sport_key": "basketball_nba",
+    "sport_title": "NBA",
+    "commence_time": "2024-11-20T00:30:00Z",
+    "home_team": "Boston Celtics",
+    "away_team": "Philadelphia 76ers",
+    "game_id": "22400123",
+    "bookmakers": [
+      {
+        "key": "pinnacle",
+        "title": "Pinnacle",
+        "last_update": "2024-11-19T22:00:00Z",
+        "markets": [
+          {
+            "key": "h2h",
+            "outcomes": [
+              {"name": "Boston Celtics", "price": -250},
+              {"name": "Philadelphia 76ers", "price": 210}
+            ]
+          },
+          {
+            "key": "spreads",
+            "outcomes": [
+              {"name": "Boston Celtics", "price": -110, "point": -6.5},
+              {"name": "Philadelphia 76ers", "price": -110, "point": 6.5}
+            ]
+          },
+          {
+            "key": "alternate_spreads",
+            "outcomes": [
+              {"name": "Boston Celtics", "price": -105, "point": -5.5},
+              {"name": "Philadelphia 76ers", "price": -115, "point": 5.5},
+              {"name": "Boston Celtics", "price": -130, "point": -6.5},
+              {"name": "Philadelphia 76ers", "price": 110, "point": 6.5},
+              {"name": "Boston Celtics", "price": -110, "point": -7.5}
+            ]
+          },
+          {
+            "key": "totals",
+            "outcomes": [
+              {"name": "Over", "price": -108, "point": 224.5},
+              {"name": "Under", "price": -112, "point": 224.5}
+            ]
+          },
+          {
+            "key": "team_totals",
+            "outcomes": [
+              {"name": "Over", "description": "Boston Celtics", "price": -115, "point": 116.5},
+              {"name": "Under", "description": "Boston Celtics", "price": -105, "point": 116.5},
+              {"name": "Over", "description": "Philadelphia 76ers", "price": -110, "point": 108.5},
+              {"name": "Under", "description": "Philadelphia 76ers", "price": -110, "point": 108.5}
+            ]
+          },
+          {
+            "key": "player_points",
+            "outcomes": [
+              {"name": "Over", "description": "Jayson Tatum", "price": -120, "point": 27.5},
+              {"name": "Under", "description": "Jayson Tatum", "price": 100, "point": 27.5},
+              {"name": "Over", "description": "Joel Embiid", "price": -115, "point": 30.5}
+            ]
+          },
+          {
+            "key": "player_points_alternate",
+            "outcomes": [
+              {"name": "Over", "description": "Jayson Tatum", "price": 130, "point": 31.5},
+              {"name": "Under", "description": "Jayson Tatum", "price": -160, "point": 31.5}
+            ]
+          },
+          {
+            "key": "player_rebounds",
+            "outcomes": [
+              {"name": "Over", "description": "Joel Embiid", "price": -110, "point": 11.5},
+              {"name": "Under", "description": "Joel Embiid", "price": -110, "point": 11.5}
+            ]
+          },
+          {
+            "key": "player_assists",
+            "outcomes": [
+              {"name": "Over", "description": "Tyrese Maxey", "price": -105, "point": 6.5},
+              {"name": "Under", "description": "Tyrese Maxey", "price": -115, "point": 6.5}
+            ]
+          },
+          {
+            "key": "player_threes",
+            "outcomes": [
+              {"name": "Over", "description": "Jayson Tatum", "price": -110, "point": 3.5},
+              {"name": "Under", "description": "Jayson Tatum", "price": -110, "point": 3.5}
+            ]
+          },
+          {
+            "key": "player_points_rebounds_assists",
+            "outcomes": [
+              {"name": "Over", "description": "Jayson Tatum", "price": -115, "point": 42.5},
+              {"name": "Under", "description": "Jayson Tatum", "price": -105, "point": 42.5}
+            ]
+          },
+          {
+            "key": "h2h_h1",
+            "outcomes": [
+              {"name": "Boston Celtics", "price": -180},
+              {"name": "Philadelphia 76ers", "price": 150}
+            ]
+          },
+          {
+            "key": "player_points_q1",
+            "outcomes": [
+              {"name": "Over", "description": "Jayson Tatum", "price": -110, "point": 7.5},
+              {"name": "Under", "description": "Jayson Tatum", "price": -110, "point": 7.5}
+            ]
+          }
+        ]
+      },
+      {
+        "key": "draftkings",
+        "title": "DraftKings",
+        "markets": [
+          {
+            "key": "h2h",
+            "outcomes": [
+              {"name": "Philadelphia 76ers", "price": 200},
+              {"name": "Boston Celtics", "price": -240}
+            ]
+          },
+          {
+            "key": "spreads",
+            "outcomes": [
+              {"name": "Philadelphia 76ers", "price": -110, "point": 6.5},
+              {"name": "Boston Celtics", "price": -110, "point": -6.5}
+            ]
+          },
+          {
+            "key": "totals",
+            "outcomes": [
+              {"name": "under", "price": -110, "point": 224.5},
+              {"name": "Over", "price": -110, "point": 224.5}
+            ]
+          }
+        ]
+      },
+      {
+        "key": "betmgm",
+        "title": "BetMGM",
+        "markets": [
+          {
+            "key": "h2h",
+            "outcomes": [
+              {"name": "Boston Celtics", "price": -245}
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]
