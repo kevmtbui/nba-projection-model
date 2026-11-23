@@ -1,6 +1,7 @@
-"""Finite pre-tip parameters for the Monte Carlo kernel."""
+"""Pre-tip parameters and the possession scoring kernel."""
 
 from src.simulation.parameters import GameParameters, SideParameters, prepare_game, shrink
+from src.simulation.scoring import ScoringDraws, simulate_scoring
 from src.simulation.priors import (
     LeagueBaseline,
     build_player_priors,
@@ -27,6 +28,7 @@ __all__ = [
     "MarginDistribution",
     "PlayerStatDistribution",
     "QuantileSet",
+    "ScoringDraws",
     "SideParameters",
     "SlateSimulation",
     "StatSummary",
@@ -39,4 +41,5 @@ __all__ = [
     "load_player_table",
     "prepare_game",
     "shrink",
+    "simulate_scoring",
 ]

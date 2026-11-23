@@ -60,7 +60,9 @@ TRANSITION_MIN = 0.08
 TRANSITION_MAX = 0.28
 
 # Shared environment shock on top of the shared pace draw.
+# Corr(z_home, z_away) = ENV_CORR. The log multiplier is mean-unbiased.
 ENV_CORR = 0.25
+LOG_EFFICIENCY_SIGMA = 0.03
 # Negative-binomial variance / mean for a quarter point total.
 SCORE_OVERDISPERSION = 1.15
 
