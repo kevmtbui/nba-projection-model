@@ -1,6 +1,9 @@
 """Slate chain from the matchup vector through the sized slip.
 
 ``offline`` reads a local odds snapshot and does not construct an API client.
+A live run refreshes that date's official injury report before the matchup
+vector and the simulation. Offline runs leave injuries unset unless a parquet
+path was passed in.
 """
 
 from __future__ import annotations
@@ -9,9 +12,12 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+import polars as pl
+
 from src.config import PROJECT_ROOT
 from src.features import build_matchup_vectors
 from src.features.schema import MatchupSlate
+from src.ingestion.injuries import ingest_injuries
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
 from src.markets.schema import EdgeBook, MarketPair
 from src.simulation import simulate_slate
@@ -20,6 +26,8 @@ from src.simulation.schema import SlateSimulation
 from src.sizing import size_book
 from src.sizing.schema import BetSlip, SizingConfig
 from src.storage import ParquetLake
+
+_InjurySource = pl.DataFrame | pl.LazyFrame | str | Path | None
 
 DEFAULT_SNAPSHOT = PROJECT_ROOT / "tests" / "fixtures" / "odds" / "slate.json"
 
@@ -50,11 +58,31 @@ def run_slate(
     n_sims: int = N_SIMS,
     seed: int = 0,
     config: SizingConfig | None = None,
+    injuries: _InjurySource = None,
+    no_injuries: bool = False,
 ) -> SlateRun:
-    """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build."""
+    """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build.
+
+    Live runs (``offline`` is false and ``no_injuries`` is false) refresh the
+    injury parquet when ``injuries`` is omitted. Offline runs stay
+    deterministic: injuries stay unset unless ``injuries`` is passed.
+    """
     store = lake or ParquetLake()
-    matchup = _matchup(target_date, store, slate)
-    simulations = simulate_slate(matchup, lake=store, n_sims=n_sims, seed=seed)
+    injury_source = _injury_source(
+        target_date,
+        lake=store,
+        offline=offline,
+        injuries=injuries,
+        no_injuries=no_injuries,
+    )
+    matchup = _matchup(target_date, store, slate, injuries=injury_source)
+    simulations = simulate_slate(
+        matchup,
+        lake=store,
+        injuries=injury_source,
+        n_sims=n_sims,
+        seed=seed,
+    )
     snapshot = _snapshot(offline=offline, snapshot_path=snapshot_path)
     pairs = normalize(snapshot)
     book = filter_edges(
@@ -73,12 +101,39 @@ def run_slate(
     )
 
 
-def _matchup(target_date: date, lake: ParquetLake, slate: MatchupSlate | None) -> MatchupSlate:
+def _matchup(
+    target_date: date,
+    lake: ParquetLake,
+    slate: MatchupSlate | None,
+    injuries: _InjurySource,
+) -> MatchupSlate:
     if slate is None:
-        return build_matchup_vectors(target_date, lake=lake)
+        return build_matchup_vectors(target_date, lake=lake, injuries=injuries)
     if slate.target_date != target_date:
         raise ValueError("slate date must equal target_date")
     return slate
+
+
+def _injury_source(
+    target_date: date,
+    *,
+    lake: ParquetLake,
+    offline: bool,
+    injuries: _InjurySource,
+    no_injuries: bool,
+) -> _InjurySource:
+    if no_injuries and injuries is not None:
+        raise ValueError("pass either injuries or no_injuries")
+    if no_injuries or (offline and injuries is None):
+        return None
+    if injuries is not None:
+        if isinstance(injuries, (pl.DataFrame, pl.LazyFrame)):
+            return injuries
+        path = Path(injuries)
+        if not path.exists():
+            raise FileNotFoundError(f"injury file not found: {path}")
+        return path
+    return ingest_injuries(target_date, lake=lake)
 
 
 def _snapshot(*, offline: bool, snapshot_path: Path | None):

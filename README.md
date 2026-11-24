@@ -51,7 +51,7 @@ Local storage is created on first use under `data/` (gitignored). Paths are `src
 
 ## Daily Pipeline & CLI (`src.pipeline.cli`)
 
-`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. Stakes are copied onto the ledger and not resized.
+`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` refreshes the official injury report, then calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. Stakes are copied onto the ledger and not resized.
 
 ### Ingestion
 
@@ -72,7 +72,7 @@ nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median <
 
 ### Daily paper-trading loop
 
-Live `run` needs `ODDS_API_KEY` and a lake with history before that date. `--discord` on `run`, `grade`, and `report` posts the private tracking summary to `DISCORD_WEBHOOK_URL` (or the bot route). That card keeps the bankroll, dollar stake, expected profit, EV, and edge. `--charts` together with `--discord` attaches those PNGs on that same tracking post. `grade --discord` and `report --discord` post dollar pnl there and nowhere else. `--offline` from this CLI does not open a Discord socket.
+Live `run` needs `ODDS_API_KEY` and a lake with history before that date. It downloads the latest official NBA injury report PDF from `ak-static.cms.nba.com`, parses it with `pdfplumber` (`src/ingestion/injuries.py`), and writes `data/injuries/date=YYYY-MM-DD/injuries.parquet`. Players with `status == "out"` have their usage redistributed before `build_matchup_vectors` and `simulate_slate`. `--discord` on `run`, `grade`, and `report` posts the private tracking summary to `DISCORD_WEBHOOK_URL` (or the bot route). That card keeps the bankroll, dollar stake, expected profit, EV, and edge. `--charts` together with `--discord` attaches those PNGs on that same tracking post. `grade --discord` and `report --discord` post dollar pnl there and nowhere else. `--offline` from this CLI does not open a Discord socket.
 
 `--show-players` prints a box score under the slip for every simulated game. `--charts` writes one dark-mode PNG per game. Both can run with `--record` and `--discord`.
 
@@ -90,7 +90,7 @@ python -m src.pipeline.cli report --date 2024-11-20 --discord
 
 ### Offline testing & CLI flag reference
 
-Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
+Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. `--offline` remains deterministic (`injuries=None`) unless `--injuries` is explicitly passed. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
 
 ```bash
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
@@ -115,7 +115,9 @@ python -m src.pipeline.cli report --date 2024-11-20
 | `--discord` | `run`, `grade`, `report` | Posts the summary. `run` can also post the public picks card. |
 | `--discord-url` | `run`, `grade`, `report` | Overrides the tracking webhook for one command. Does not redirect the picks card. |
 | `--record` | `run` | Appends the slip to the ledger. |
-| `--offline` | `run` | Reads the local odds fixture and does not open a Discord socket. |
+| `--injuries` | `run` | Use this injury parquet and skip the PDF fetch. Works with `--offline`. |
+| `--no-injuries` | `run` | Do not fetch or apply an injury report. Every prior player stays active. |
+| `--offline` | `run` | Reads the local odds fixture and does not open a Discord socket. Injuries stay unset (`injuries=None`) unless `--injuries` is passed. |
 | `--n-sims`, `--seed` | `run` | Override the draw count and seed for that command. |
 | `--date` | `run`, `close`, `grade`; optional on `report` | Slate date. `report` with no date sums every partition. |
 | `--bankroll` | `run` | Dollar bankroll used to size the slip. |
@@ -251,12 +253,14 @@ slip = size_book(
 ```
 data/nba.duckdb
 data/parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
+data/injuries/date=YYYY-MM-DD/injuries.parquet
 data/raw_cache/{game_details,overrides,pbp,schedule}/
 data/ledger/date=*/bets.parquet
 data/reports/date=YYYY-MM-DD/<game_id>_projections.png
 ```
 
 - `data/parquet/` is the hive lake. `season` and `game_date` are partition keys and are not stored inside the Parquet files.
+- `data/injuries/` is one `injuries.parquet` per slate date (`team_id`, `player_id`, `game_date`, `status`). `status == "out"` redistributes usage.
 - `data/ledger/` is one `bets.parquet` per slate date. The DuckDB view `ledger` reads the hive key `date` back as `target_date`.
 
 ### `src/` and `tests/`
@@ -265,7 +269,7 @@ data/reports/date=YYYY-MM-DD/<game_id>_projections.png
 src/
   config.py
   schemas/          game, possession, boxscore, tracking
-  ingestion/        cli, clients, etl, garbage_time, rate_limit, seed_synthetic
+  ingestion/        cli, clients, etl, garbage_time, injuries, rate_limit, seed_synthetic
   storage/          parquet_writer, duckdb_store
   features/         io, prep, pace, factors, spatial, adjust, context,
                     officials, roster, reference, assemble, schema, config
@@ -277,6 +281,7 @@ src/
 tests/
   test_schemas.py
   test_ingestion_core.py
+  test_ingestion_injuries.py
   test_etl.py
   test_storage.py
   test_phase1_acceptance.py

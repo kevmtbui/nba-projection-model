@@ -37,6 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--bankroll", required=True, type=float)
     run.add_argument("--offline", action="store_true", help="Read the local odds fixture")
     run.add_argument("--snapshot", type=Path, default=None, help="Odds snapshot JSON")
+    run.add_argument("--injuries", type=Path, default=None, help="Injury parquet. Skips the live fetch.")
+    run.add_argument("--no-injuries", action="store_true", help="Do not fetch or apply an injury report.")
     run.add_argument("--n-sims", type=int, default=N_SIMS)
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
@@ -73,6 +75,8 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             snapshot_path=args.snapshot,
             n_sims=args.n_sims,
             seed=args.seed,
+            injuries=args.injuries,
+            no_injuries=args.no_injuries,
         )
         _print_slip(priced.slip)
         if args.show_players:
