@@ -1,6 +1,6 @@
 # nba-projection-model
 
-Local lakehouse, pre-tip feature builder, and Monte Carlo simulator for NBA games. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions.
+Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, and Phase 4 multi-book de-vigging. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus.
 
 ## layout
 
@@ -14,6 +14,7 @@ src/
                     officials, roster, reference, assemble, schema, config
   simulation/       config, schema, priors, parameters, scoring, players,
                     distributions, engine
+  markets/          config, schema, odds, devig, ev
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -34,6 +35,10 @@ tests/
   test_simulation_scoring.py
   test_simulation_players.py
   test_simulation_acceptance.py
+  test_markets_odds.py
+  test_markets_devig.py
+  test_markets_ev.py
+  test_markets_acceptance.py
 data/               gitignored
   nba.duckdb
   parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
@@ -124,12 +129,31 @@ Null rates shrink to the league prior. `n = 0` returns the prior. Pace is clippe
 
 `GameSimulation` holds `game_id`, `n_sims`, `seed`, `margin`, `total`, `home_total`, `away_total`, and `players`. Margin has `mean`, `quantiles`, `median_home_margin`, `fair_home_spread` (the negation of that median), `home_win_prob`, `away_win_prob`, `tie_prob`, `margin_points`, and `margin_pmf`. The total has `mean`, `quantiles`, `total_points`, and `over_prob`, where `over_prob[i]` is P(total >= `total_points[i]`). Each team total has `side`, `mean`, `quantiles`, `points`, and `pmf`. Each player has `player_id`, `team_id`, `player_name`, and `points`, `rebounds`, `assists`, `fg3m`, `pra`, `minutes`. Those six are a `mean` plus `quantiles`. The grid is 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95. `quantiles.q` and `quantiles.value` are the same length.
 
+## markets
+
+```bash
+python -c "
+from src.markets import ONTARIO_BOOKS, load_snapshot, normalize
+
+pairs = normalize(load_snapshot('tests/fixtures/odds/slate.json'))
+print(len(pairs), ONTARIO_BOOKS)
+"
+```
+
+`load_snapshot` reads a local Odds API payload and does not open a socket. `OddsClient.fetch_snapshot` and `fetch_event` call `https://api.the-odds-api.com/v4` with `ODDS_API_KEY`. Featured markets are `h2h`, `spreads`, and `totals`. Event odds add team totals and player props. `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
+
+American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
+
+`devig` returns a fair simplex. Multiplicative is `p_i = q_i / B`. Additive is `p_i = q_i - (B - 1) / n` and raises when a fair probability is non-positive. Power solves `sum q_i^k = 1`. Two-outcome Shin uses Clarke's `z` and matches additive. More than two outcomes solve `sum p_i = 1` for `z`. Power and that Shin root use `brentq`. `solver="newton"` agrees within `1e-12`.
+
+`consensus` renormalizes sharp weights over the books present: pinnacle 0.45, circa 0.25, bookmaker 0.20, betcris 0.10. Median and trimmed mean are componentwise, then divided through to sum to 1. With no sharp book the aggregate is an equal-weight median and `used_fallback` is true.
+
+`filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced. `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned. A row stays when EV is strictly above 0.
+
 ## tests
 
 ```bash
 pytest
 ```
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms.
-
-Market de-vigging is next.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus.
