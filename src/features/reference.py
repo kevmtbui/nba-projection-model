@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 
-# Statute miles. Same building is 0; LA–SF is roughly 340–380.
+# Statute miles. Same building is 0; LA-SF is roughly 340-380.
 EARTH_RADIUS_MILES = 3958.7613
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
