@@ -2,6 +2,147 @@
 
 Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, Phase 4 multi-book de-vigging, Phase 5 fractional Kelly sizing, and Phase 6 the paper-trading ledger. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus. `size_book` turns that `EdgeBook` into a bankroll-capped slip. `run_slate` chains those four steps. The ledger records the slip, the closing sharp price, and the settled pnl.
 
+## setup
+
+Python 3.11, 3.12, or 3.13. `pyproject.toml` requires `>=3.11,<3.14`. `.python-version` is 3.13. There is no `requirements.txt`; the install is the package extra.
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+```bash
+uv venv --python 3.13
+source .venv/bin/activate
+uv pip install -e ".[dev]"
+```
+
+`pytest` is the offline suite. It does not need API keys.
+
+```bash
+pytest
+```
+
+Environment variables are read at call time. Offline commands and `pytest` leave them unset.
+
+| Variable | Use |
+| --- | --- |
+| `ODDS_API_KEY` | Live `run`. Sent to `https://api.the-odds-api.com/v4`. |
+| `DISCORD_WEBHOOK_URL` | Default `--discord` route. `POST` this URL. |
+| `DISCORD_BOT_TOKEN` | With `DISCORD_CHANNEL_ID`, posts as a bot instead of the webhook. |
+| `DISCORD_CHANNEL_ID` | Channel id for that bot route. |
+
+`--discord-url` overrides the webhook for one command. If both the bot pair and the webhook are set, the bot route wins unless `--discord-url` is passed.
+
+Local storage is created on first use under `data/` (gitignored). Paths are `src/config.py`.
+
+```
+data/nba.duckdb
+data/parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
+data/raw_cache/{game_details,overrides,pbp,schedule}/
+data/ledger/date=*/bets.parquet
+```
+
+`data/parquet/` is the hive lake. `season` and `game_date` are partition keys and are not stored inside the Parquet files. `data/ledger/` is one `bets.parquet` per slate date. The DuckDB view `ledger` reads the hive key `date` back as `target_date`.
+
+## ingest
+
+`nba-ingest` writes historical games, possessions, and player box scores into the lake. `backfill` calls nba_api / pbpstats. `seed-synthetic` does not.
+
+```bash
+nba-ingest init-db
+nba-ingest seed-synthetic          # offline: 3 seasons, 1230 games x 200 possessions
+nba-ingest backfill --seasons 2023-24 --max-games 1
+nba-ingest backfill --seasons 2022-23,2023-24,2024-25
+nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median < 50ms
+```
+
+`backfill` loads Regular Season games only. Default rate limit is 1.5 requests/second, concurrency 2. Possessions are tagged garbage time when the period is 4 or later and the margin is over 20; win probability outside 5-95% (and any garbage-time possession) is low leverage. Both flags are dropped from the team-metrics query and from feature rates.
+
+`init-db` creates views over `games`, `boxscores`, and `tracking`. Possessions are copied into a native DuckDB table so the team-metrics aggregation stays under the 50ms check. Tracking has a schema and a writer; the client does not fetch it.
+
+## pipeline
+
+`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. Stakes are copied onto the ledger and not resized.
+
+Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
+
+```bash
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --n-sims 2000 --seed 0 --record
+python -m src.pipeline.cli close --date 2024-11-20 --snapshot tests/fixtures/odds/slate.json
+python -m src.pipeline.cli grade --date 2024-11-20
+python -m src.pipeline.cli report
+python -m src.pipeline.cli report --date 2024-11-20
+```
+
+Live `run` needs `ODDS_API_KEY` and a lake with history before that date. `--discord` on `run`, `grade`, and `report` posts the summary. `--offline` from this CLI does not open a Discord socket.
+
+```bash
+export ODDS_API_KEY=...
+export DISCORD_WEBHOOK_URL=...
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --record
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --discord-url https://discord.com/api/webhooks/...
+python -m src.pipeline.cli grade --date 2024-11-20 --discord
+python -m src.pipeline.cli report --date 2024-11-20 --discord
+```
+
+`close` de-vigs a local closing snapshot (`--method` default `multiplicative`, `--aggregation` default `weighted`) and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` reads final scores from `data/parquet/`. A win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` with no date sums every partition: tickets, settled counts, stake, pnl, ROI, and mean CLV.
+
+The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Embeds stop at 10 and at 6,000 characters. `--ledger` and `--lake` override `data/ledger` and `data/parquet` for one command.
+
+`record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`.
+
+## configuration
+
+Edit the module defaults, or pass the same fields into the function for one call. Caps must nest: `min_bet_pct <= max_bet_pct <= max_game_pct <= max_slate_pct <= 1`.
+
+Draws are `n_sims`, not a separate `n_draws`. The default is `N_SIMS = 10_000` in `src/simulation/config.py`. `simulate_slate(..., n_sims=10_000, seed=0)` and `run --n-sims` / `--seed` use that count. Each slate game is drawn with `seed + int(game_id)`. `summarize` keeps the distribution and drops the raw draws.
+
+Same-game correlation is in `src/sizing/config.py`, not the simulator. Cross-game correlation is 0. `FAMILY_RHO` is the absolute correlation by market family (side/side 0.90, total/total 0.90, player/player 0.25). `PLAYER_SAME_RHO` is 0.70. `PLAYER_CROSS_TEAM_RHO` is 0.05. When `GameDraws` settle every leg, `size_book` uses those draws instead of the scalar.
+
+Pricing defaults live in `src/markets/config.py`.
+
+| Name | Default | Role |
+| --- | --- | --- |
+| `DEVIG_METHOD` | `multiplicative` | `multiplicative`, `additive`, `power`, or `shin`. |
+| `AGGREGATION` | `weighted` | `weighted`, `median`, or `trimmed_mean`. |
+| `EV_THRESHOLD` | `0.0` | `filter_edges(..., threshold=)` keeps rows with EV strictly above this. |
+| `SHARP_WEIGHTS` | pinnacle 0.45, circa 0.25, bookmaker 0.20, betcris 0.10 | Renormalized over the sharp books present. |
+| `ONTARIO_BOOKS` | fanduel, draftkings, betmgm, bet365, pointsbetus, thescorebet, caesars, northstarbets | Retail books `run` is allowed to bet. Sharp books stay in the consensus. |
+
+`close --method` and `--aggregation` take the same names. Multiplicative is `p_i = q_i / B`. Additive is `p_i = q_i - (B - 1) / n` and raises when a fair probability is non-positive. Power solves `sum q_i^k = 1`. Two-outcome Shin uses Clarke's `z`. With no sharp book, the aggregate is an equal-weight median and `used_fallback` is true.
+
+```python
+from src.markets import filter_edges
+from src.markets.config import ONTARIO_BOOKS
+
+book = filter_edges(sims, pairs, method="power", books=ONTARIO_BOOKS, threshold=0.02)
+```
+
+Risk defaults live in `src/sizing/config.py` and on `SizingConfig`. `kelly_fraction` is 0.25. `max_bet_pct` is 0.03, `max_game_pct` 0.05, `max_slate_pct` 0.10, `min_bet_pct` 0. `anchor` is `model`, `sharp`, or `min`. `unit` is `None`; set a dollar size to round half away from zero and peel back onto the caps. `full_kelly` is `EV / (d - 1)`. A -110 price (`d = 21/11`) and a 55% win is full Kelly 0.055 and quarter-Kelly 0.01375.
+
+```python
+from src.sizing import SizingConfig, size_book
+
+slip = size_book(
+    book,
+    bankroll=10_000,
+    config=SizingConfig(
+        bankroll=10_000,
+        kelly_fraction=0.25,
+        max_bet_pct=0.03,
+        max_game_pct=0.05,
+        max_slate_pct=0.10,
+        anchor="min",
+        unit=5.0,
+    ),
+)
+```
+
+`anchor="model"` scales the model fraction. `anchor="sharp"` scales `kelly_sharp`. `anchor="min"` scales the smaller of the two. Stakes under `min_bet_pct` drop. Stakes over `max_bet_pct` clip. Zero stakes are omitted.
+
 ## layout
 
 ```
@@ -46,61 +187,9 @@ tests/
   test_sizing_acceptance.py
   test_pipeline_acceptance.py
   test_pipeline_discord.py
-data/               gitignored
-  nba.duckdb
-  parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
-  raw_cache/{game_details,overrides,pbp,schedule}/
-  ledger/date=*/bets.parquet
 ```
-
-## setup
-
-Python 3.11-3.13. `.python-version` is 3.13.
-
-```bash
-uv venv --python 3.13
-source .venv/bin/activate
-uv pip install -e ".[dev]"
-```
-
-```bash
-python3.13 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
-
-## ingest
-
-```bash
-nba-ingest init-db
-nba-ingest seed-synthetic          # offline: 3 seasons, 1230 games x 200 possessions
-nba-ingest backfill --seasons 2023-24 --max-games 1
-nba-ingest backfill --seasons 2022-23,2023-24,2024-25
-nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median < 50ms
-```
-
-`backfill` loads Regular Season games only. Default rate limit is 1.5 requests/second, concurrency 2. Possessions are tagged garbage time when the period is 4 or later and the margin is over 20; win probability outside 5-95% (and any garbage-time possession) is low leverage. Both flags are dropped from the team-metrics query and from feature rates.
-
-`seed-synthetic` writes the same possession partitions without hitting the API. Use it to exercise `verify-latency` offline.
-
-## storage
-
-Parquet is partitioned by `season` and `game_date`. Those two columns are hive keys: they are not stored inside the file, and DuckDB / Polars read them back with hive partitioning.
-
-`init-db` creates views over `games`, `boxscores`, and `tracking`. Possessions are copied into a native DuckDB table so the team-metrics aggregation stays under the 50ms check. The backfill writes games, possessions, and box scores. Tracking has a schema and a writer; the client does not fetch it. Feature code reads a tracking partition when one is there.
 
 ## features
-
-```bash
-python -c "
-from datetime import date
-from src.features import FEATURE_COLUMNS, build_matchup_vectors
-from src.storage import ParquetLake
-
-slate = build_matchup_vectors(date(2024, 11, 20), lake=ParquetLake())
-print(slate.target_date, len(slate.games), len(FEATURE_COLUMNS))
-"
-```
 
 `build_matchup_vectors(target_date, lake, injuries=None, officials=None)` returns a `MatchupSlate`. Each game is a `MatchupVector`: pace block, home side, away side, context, and `vector` aligned to `FEATURE_COLUMNS` (90 floats). Missing rates are `None` on the object and `NaN` in the vector.
 
@@ -115,87 +204,28 @@ Context is rest (capped at 7 days), back-to-back, three-in-four, haversine miles
 
 ## simulation
 
-```bash
-python -c "
-from datetime import date
-from src.features import build_matchup_vectors
-from src.simulation import simulate_slate
-from src.storage import ParquetLake
-
-lake = ParquetLake()
-slate = build_matchup_vectors(date(2024, 11, 20), lake=lake)
-sims = simulate_slate(slate, lake=lake, n_sims=10_000, seed=0)
-print(sims.target_date, len(sims.games))
-"
-```
-
-`simulate_matchup(matchup, *, lake, target_date, injuries=None, n_sims=10_000, seed=0)` returns one `GameSimulation`. `simulate_slate(slate, *, lake, injuries=None, n_sims=10_000, seed=0)` returns a `SlateSimulation`: `target_date` and `games` keyed by 10-digit game id. Each slate game uses `seed + int(game_id)`.
+`simulate_matchup(matchup, *, lake, target_date, injuries=None, n_sims=10_000, seed=0)` returns one `GameSimulation`. `simulate_slate(slate, *, lake, injuries=None, n_sims=10_000, seed=0)` returns a `SlateSimulation` keyed by 10-digit game id.
 
 `load_player_table(lake, matchup, target_date, injuries=None)` is the season-to-date rotation. `prepare_game(matchup, players=None, baseline=None)` turns a matchup into finite pace and offensive ratings. `run_game(params, *, n_sims=10_000, seed=0)` draws the games. `summarize(draws)` returns the `GameSimulation` and does not keep the raw draws.
 
 Null rates shrink to the league prior. `n = 0` returns the prior. Pace is clipped to 88-112. With no finite factors, pace is 100 and both offensive ratings are 110. A missing injury or officials file leaves the usage adjustment at 0 and the crew adjustment at 0. An empty rotation returns `players = []`.
 
-`GameSimulation` holds `game_id`, `n_sims`, `seed`, `margin`, `total`, `home_total`, `away_total`, and `players`. Margin has `mean`, `quantiles`, `median_home_margin`, `fair_home_spread` (the negation of that median), `home_win_prob`, `away_win_prob`, `tie_prob`, `margin_points`, and `margin_pmf`. The total has `mean`, `quantiles`, `total_points`, and `over_prob`, where `over_prob[i]` is P(total >= `total_points[i]`). Each team total has `side`, `mean`, `quantiles`, `points`, and `pmf`. Each player has `player_id`, `team_id`, `player_name`, and `points`, `rebounds`, `assists`, `fg3m`, `pra`, `minutes`. Those six are a `mean` plus `quantiles`. The grid is 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95. `quantiles.q` and `quantiles.value` are the same length.
+`GameSimulation` holds `game_id`, `n_sims`, `seed`, `margin`, `total`, `home_total`, `away_total`, and `players`. Margin has `mean`, `quantiles`, `median_home_margin`, `fair_home_spread` (the negation of that median), `home_win_prob`, `away_win_prob`, `tie_prob`, `margin_points`, and `margin_pmf`. The total has `mean`, `quantiles`, `total_points`, and `over_prob`, where `over_prob[i]` is P(total >= `total_points[i]`). Each team total has `side`, `mean`, `quantiles`, `points`, and `pmf`. Each player has `player_id`, `team_id`, `player_name`, and `points`, `rebounds`, `assists`, `fg3m`, `pra`, `minutes`. Those six are a `mean` plus `quantiles`. The grid is 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95.
 
 ## markets
 
-```bash
-python -c "
-from src.markets import ONTARIO_BOOKS, load_snapshot, normalize
-
-pairs = normalize(load_snapshot('tests/fixtures/odds/slate.json'))
-print(len(pairs), ONTARIO_BOOKS)
-"
-```
-
-`load_snapshot` reads a local Odds API payload and does not open a socket. `OddsClient.fetch_snapshot` and `fetch_event` call `https://api.the-odds-api.com/v4` with `ODDS_API_KEY`. Featured markets are `h2h`, `spreads`, and `totals`. Event odds add team totals and player props. `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
+`load_snapshot` reads a local Odds API payload and does not open a socket. `OddsClient.fetch_snapshot` and `fetch_event` call the API with `ODDS_API_KEY`. Featured markets are `h2h`, `spreads`, and `totals`. Event odds add team totals and player props. `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
 
 American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
 
-`devig` returns a fair simplex. Multiplicative is `p_i = q_i / B`. Additive is `p_i = q_i - (B - 1) / n` and raises when a fair probability is non-positive. Power solves `sum q_i^k = 1`. Two-outcome Shin uses Clarke's `z` and matches additive. More than two outcomes solve `sum p_i = 1` for `z`. Power and that Shin root use `brentq`. `solver="newton"` agrees within `1e-12`.
-
-`consensus` renormalizes sharp weights over the books present: pinnacle 0.45, circa 0.25, bookmaker 0.20, betcris 0.10. Median and trimmed mean are componentwise, then divided through to sum to 1. With no sharp book the aggregate is an equal-weight median and `used_fallback` is true.
-
-`filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced. `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned. A row stays when EV is strictly above 0.
+`filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced. `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned.
 
 ## sizing
 
-```bash
-python -c "
-from src.sizing import size_book
+`sharp_kelly` puts `p_fair` on the no-push win and keeps the same push mass. `size_edge` multiplies the chosen fraction by `kelly_fraction`.
 
-slip = size_book(book, bankroll=10_000)
-print(slip.slate_stake_pct, len(slip.bets))
-"
-```
-
-`full_kelly` is `EV / (d - 1)`. Non-positive EV returns 0. Push mass stays in EV. `sharp_kelly` puts `p_fair` on the no-push win and keeps the same push mass. `size_edge` multiplies the model fraction by `kelly_fraction` (default 0.25). `anchor="sharp"` uses the sharp fraction. `anchor="min"` uses the smaller one. Stakes under `min_bet_pct` drop. Stakes over `max_bet_pct` clip. Defaults: min 0, bet 0.03, game 0.05, slate 0.10.
-
-`size_book` haircuts a game with two or more positive stakes. If `GameDraws` settle every leg, SLSQP maximizes mean log wealth on the unscaled stake, then multiplies by `kelly_fraction`. Team totals need `teams`, a map of `game_id` to `(home, away)`. Otherwise a same-game correlation scalar discounts the marginal stakes. Cross-game correlation is 0. Stakes are not increased. Caps run after the haircut. `unit` rounds half away from zero and peels one unit at a time back onto the caps. Zero stakes are omitted.
-
-A -110 price (`d = 21/11`) and a 55% win is full Kelly 0.055 and quarter-Kelly 0.01375.
-
-## pipeline
-
-```bash
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
-python -m src.pipeline.cli close --date 2024-11-20 --snapshot close.json
-python -m src.pipeline.cli grade --date 2024-11-20
-python -m src.pipeline.cli report --date 2024-11-20
-```
-
-`run` calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. `--offline` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. Live mode is the path that does. `--record` appends the slip. Stakes are copied and not resized.
-
-Tickets are one Parquet file per slate date, `data/ledger/date=YYYY-MM-DD/bets.parquet`. `date` is the hive key and is not stored in the file. A DuckDB view named `ledger` reads it back as `target_date`. The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op.
-
-`record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`. `close` de-vigs the closing pairs with the sharp weights and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` settles against lake scores: a win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` prints tickets, settled counts, stake, pnl, ROI, and mean CLV.
-
-`--discord` on `run`, `grade`, and `report` posts that summary. `--discord-url` overrides the webhook. `DISCORD_WEBHOOK_URL` is the default route. `DISCORD_BOT_TOKEN` and `DISCORD_CHANNEL_ID` together post as a bot instead. `--offline` does not open that socket unless `--discord` is paired with an injected HTTP client. Embeds stop at 10 and at 6,000 characters.
+`size_book` haircuts a game with two or more positive stakes. If `GameDraws` settle every leg, SLSQP maximizes mean log wealth on the unscaled stake, then multiplies by `kelly_fraction`. Team totals need `teams`, a map of `game_id` to `(home, away)`. Otherwise the correlation scalar above discounts the marginal stakes. Stakes are not increased. Caps run after the haircut. `unit` rounds last.
 
 ## tests
 
-```bash
-pytest
-```
-
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket. `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, and the 10-embed cap through a mock transport.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket. `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, and the 10-embed cap through a mock transport.
