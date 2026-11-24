@@ -1,6 +1,6 @@
 # nba-projection-model
 
-Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, and Phase 4 multi-book de-vigging. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus.
+Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, Phase 4 multi-book de-vigging, and Phase 5 fractional Kelly sizing. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus. `size_book` turns that `EdgeBook` into a bankroll-capped slip.
 
 ## layout
 
@@ -15,6 +15,7 @@ src/
   simulation/       config, schema, priors, parameters, scoring, players,
                     distributions, engine
   markets/          config, schema, odds, devig, ev
+  sizing/           config, schema, kelly, portfolio
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -39,6 +40,9 @@ tests/
   test_markets_devig.py
   test_markets_ev.py
   test_markets_acceptance.py
+  test_sizing_kelly.py
+  test_sizing_portfolio.py
+  test_sizing_acceptance.py
 data/               gitignored
   nba.duckdb
   parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
@@ -150,10 +154,27 @@ American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American
 
 `filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced. `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned. A row stays when EV is strictly above 0.
 
+## sizing
+
+```bash
+python -c "
+from src.sizing import size_book
+
+slip = size_book(book, bankroll=10_000)
+print(slip.slate_stake_pct, len(slip.bets))
+"
+```
+
+`full_kelly` is `EV / (d - 1)`. Non-positive EV returns 0. Push mass stays in EV. `sharp_kelly` puts `p_fair` on the no-push win and keeps the same push mass. `size_edge` multiplies the model fraction by `kelly_fraction` (default 0.25). `anchor="sharp"` uses the sharp fraction. `anchor="min"` uses the smaller one. Stakes under `min_bet_pct` drop. Stakes over `max_bet_pct` clip. Defaults: min 0, bet 0.03, game 0.05, slate 0.10.
+
+`size_book` haircuts a game with two or more positive stakes. If `GameDraws` settle every leg, SLSQP maximizes mean log wealth on the unscaled stake, then multiplies by `kelly_fraction`. Team totals need `teams`, a map of `game_id` to `(home, away)`. Otherwise a same-game correlation scalar discounts the marginal stakes. Cross-game correlation is 0. Stakes are not increased. Caps run after the haircut. `unit` rounds half away from zero and peels one unit at a time back onto the caps. Zero stakes are omitted.
+
+A -110 price (`d = 21/11`) and a 55% win is full Kelly 0.055 and quarter-Kelly 0.01375.
+
 ## tests
 
 ```bash
 pytest
 ```
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair.
