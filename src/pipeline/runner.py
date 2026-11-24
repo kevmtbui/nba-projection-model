@@ -1,0 +1,73 @@
+"""Slate chain from the matchup vector through the sized slip.
+
+``offline`` reads a local odds snapshot and does not construct an API client.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+from src.config import PROJECT_ROOT
+from src.features import build_matchup_vectors
+from src.features.schema import MatchupSlate
+from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
+from src.markets.schema import EdgeBook
+from src.simulation import simulate_slate
+from src.simulation.config import N_SIMS
+from src.sizing import size_book
+from src.sizing.schema import BetSlip, SizingConfig
+from src.storage import ParquetLake
+
+DEFAULT_SNAPSHOT = PROJECT_ROOT / "tests" / "fixtures" / "odds" / "slate.json"
+
+
+@dataclass(frozen=True)
+class SlateRun:
+    """Sized slip and the edge book it was cut from. Stakes are not resized later."""
+
+    slip: BetSlip
+    edge_book: EdgeBook
+
+
+def run_slate(
+    target_date: date,
+    bankroll: float,
+    *,
+    lake: ParquetLake | None = None,
+    offline: bool = False,
+    snapshot_path: Path | None = None,
+    slate: MatchupSlate | None = None,
+    n_sims: int = N_SIMS,
+    seed: int = 0,
+    config: SizingConfig | None = None,
+) -> SlateRun:
+    """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build."""
+    store = lake or ParquetLake()
+    matchup = _matchup(target_date, store, slate)
+    simulations = simulate_slate(matchup, lake=store, n_sims=n_sims, seed=seed)
+    snapshot = _snapshot(offline=offline, snapshot_path=snapshot_path)
+    book = filter_edges(
+        simulations,
+        normalize(snapshot),
+        books=ONTARIO_BOOKS,
+        target_date=target_date,
+    )
+    slip = size_book(book, bankroll=bankroll, config=config)
+    return SlateRun(slip=slip, edge_book=book)
+
+
+def _matchup(target_date: date, lake: ParquetLake, slate: MatchupSlate | None) -> MatchupSlate:
+    if slate is None:
+        return build_matchup_vectors(target_date, lake=lake)
+    if slate.target_date != target_date:
+        raise ValueError("slate date must equal target_date")
+    return slate
+
+
+def _snapshot(*, offline: bool, snapshot_path: Path | None):
+    if offline or snapshot_path is not None:
+        return load_snapshot(snapshot_path or DEFAULT_SNAPSHOT)
+    with OddsClient() as client:
+        return client.fetch_snapshot()

@@ -1,0 +1,173 @@
+"""CLI for the daily slate, the closing line, and the settled ledger."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from src.markets import load_snapshot, normalize
+from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
+from src.pipeline.runner import run_slate
+from src.pipeline.schema import CloseReport, LedgerReport
+from src.simulation.config import N_SIMS
+from src.sizing.schema import BetSlip
+from src.storage import ParquetLake
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--ledger", type=Path, default=None, help="Ledger root. Default: data/ledger")
+    common.add_argument("--lake", type=Path, default=None, help="Parquet lake root. Default: data/parquet")
+
+    parser = argparse.ArgumentParser(
+        prog="python -m src.pipeline.cli",
+        description="Phase 6 slate runner and paper-trading ledger",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", parents=[common], help="Price and size one slate")
+    run.add_argument("--date", required=True, type=_parse_date)
+    run.add_argument("--bankroll", required=True, type=float)
+    run.add_argument("--offline", action="store_true", help="Read the local odds fixture")
+    run.add_argument("--snapshot", type=Path, default=None, help="Odds snapshot JSON")
+    run.add_argument("--n-sims", type=int, default=N_SIMS)
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
+
+    close = sub.add_parser("close", parents=[common], help="Stamp closing sharp probabilities")
+    close.add_argument("--date", required=True, type=_parse_date)
+    close.add_argument("--snapshot", required=True, type=Path)
+    close.add_argument("--method", default="multiplicative")
+    close.add_argument("--aggregation", default="weighted")
+
+    grade = sub.add_parser("grade", parents=[common], help="Settle one date against the lake")
+    grade.add_argument("--date", required=True, type=_parse_date)
+
+    report = sub.add_parser("report", parents=[common], help="Summarize the ledger")
+    report.add_argument("--date", type=_parse_date, default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    lake = ParquetLake(args.lake) if args.lake is not None else ParquetLake()
+    if args.command == "run":
+        priced = run_slate(
+            args.date,
+            args.bankroll,
+            lake=lake,
+            offline=args.offline,
+            snapshot_path=args.snapshot,
+            n_sims=args.n_sims,
+            seed=args.seed,
+        )
+        _print_slip(priced.slip)
+        if args.record:
+            inserted = record_slip(
+                priced.slip,
+                priced.edge_book,
+                placed_at=datetime.now(timezone.utc),
+                root=args.ledger,
+            )
+            print(f"recorded={len(inserted)}")
+        return 0
+
+    if args.command == "close":
+        report = stamp_closing(
+            args.date,
+            normalize(load_snapshot(args.snapshot)),
+            method=args.method,
+            aggregation=args.aggregation,
+            root=args.ledger,
+        )
+        _print_close(report)
+        return 0
+
+    if args.command == "grade":
+        _print_report(grade_settled(args.date, lake, root=args.ledger))
+        return 0
+
+    if args.command == "report":
+        _print_report(Ledger(args.ledger).report(args.date))
+        return 0
+    return 2
+
+
+def _print_slip(slip: BetSlip) -> None:
+    rows = [
+        [
+            bet.game_id,
+            bet.book,
+            bet.market.value,
+            bet.side.value,
+            "" if bet.line is None else f"{bet.line:.4g}",
+            f"{bet.decimal_odds:.4f}",
+            f"{bet.stake_pct:.4f}",
+            f"{bet.stake_amount:.2f}",
+            f"{bet.ev:.4f}",
+            f"{bet.edge:.4f}",
+        ]
+        for bet in slip.bets
+    ]
+    print(
+        _table(
+            ["game_id", "book", "market", "side", "line", "odds", "stake_pct", "stake", "ev", "edge"],
+            rows,
+        )
+    )
+    print(
+        f"bets={len(slip.bets)} stake_pct={slip.slate_stake_pct:.4f} "
+        f"stake={slip.slate_stake_amount:.2f} expected_profit={slip.expected_profit:.2f}"
+    )
+
+
+def _print_close(report: CloseReport) -> None:
+    print(
+        _table(
+            ["date", "stamped", "already_stamped", "unmatched"],
+            [[report.target_date.isoformat(), report.stamped, report.already_stamped, report.unmatched]],
+        )
+    )
+
+
+def _print_report(report: LedgerReport) -> None:
+    rows = [
+        ("date", "" if report.target_date is None else report.target_date.isoformat()),
+        ("tickets", report.tickets),
+        ("settled", report.settled),
+        ("wins", report.wins),
+        ("pushes", report.pushes),
+        ("losses", report.losses),
+        ("unsettled", report.unsettled),
+        ("staked", f"{report.staked:.2f}"),
+        ("pnl", f"{report.pnl:.2f}"),
+        ("roi", "" if report.roi is None else f"{report.roi:.4f}"),
+        ("mean_clv", "" if report.mean_clv is None else f"{report.mean_clv:.4f}"),
+        ("mean_clv_ev", "" if report.mean_clv_ev is None else f"{report.mean_clv_ev:.4f}"),
+    ]
+    print(_table(["field", "value"], rows))
+
+
+def _table(headers: list[str], rows: list[list[object]]) -> str:
+    text = [[str(cell) for cell in row] for row in rows]
+    widths = [len(header) for header in headers]
+    for row in text:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def render(row: list[str]) -> str:
+        return "  ".join(cell.ljust(widths[index]) for index, cell in enumerate(row))
+
+    lines = [render(headers), render(["-" * width for width in widths])]
+    lines.extend(render(row) for row in text)
+    return "\n".join(lines)
+
+
+def _parse_date(value: str) -> date:
+    return date.fromisoformat(value)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
