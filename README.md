@@ -190,7 +190,7 @@ Tickets are one Parquet file per slate date, `data/ledger/date=YYYY-MM-DD/bets.p
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`. `close` de-vigs the closing pairs with the sharp weights and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` settles against lake scores: a win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` prints tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
-`--discord` on `run`, `grade`, and `report` posts that summary. `DISCORD_WEBHOOK_URL` is the default route. `DISCORD_BOT_TOKEN` and `DISCORD_CHANNEL_ID` post as a bot instead. `--offline` does not open that socket unless `--discord` is paired with an injected HTTP client. Embeds stop at 10 and at 6,000 characters.
+`--discord` on `run`, `grade`, and `report` posts that summary. `--discord-url` overrides the webhook. `DISCORD_WEBHOOK_URL` is the default route. `DISCORD_BOT_TOKEN` and `DISCORD_CHANNEL_ID` together post as a bot instead. `--offline` does not open that socket unless `--discord` is paired with an injected HTTP client. Embeds stop at 10 and at 6,000 characters.
 
 ## tests
 
