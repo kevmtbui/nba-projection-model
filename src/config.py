@@ -9,6 +9,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 PARQUET_DIR = DATA_DIR / "parquet"
 RAW_CACHE_DIR = DATA_DIR / "raw_cache"
 DUCKDB_PATH = DATA_DIR / "nba.duckdb"
+LEDGER_DIR = DATA_DIR / "ledger"
 
 # NBA Stats / data.nba endpoints are sensitive to burst traffic.
 DEFAULT_REQUESTS_PER_SECOND = 1.5
@@ -26,7 +27,7 @@ DEFAULT_BACKFILL_SEASONS = ("2022-23", "2023-24", "2024-25")
 
 def ensure_data_dirs() -> None:
     """Create local lakehouse directories if they do not exist."""
-    for path in (DATA_DIR, PARQUET_DIR, RAW_CACHE_DIR):
+    for path in (DATA_DIR, PARQUET_DIR, RAW_CACHE_DIR, LEDGER_DIR):
         path.mkdir(parents=True, exist_ok=True)
     for sub in ("games", "possessions", "boxscores", "tracking"):
         (PARQUET_DIR / sub).mkdir(parents=True, exist_ok=True)
