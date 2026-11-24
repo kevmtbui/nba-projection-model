@@ -1,6 +1,6 @@
 # nba-projection-model
 
-Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, Phase 4 multi-book de-vigging, and Phase 5 fractional Kelly sizing. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus. `size_book` turns that `EdgeBook` into a bankroll-capped slip.
+Phase 1 is the lakehouse, Phase 2 the pre-tip feature vector, Phase 3 the Monte Carlo slate, Phase 4 multi-book de-vigging, Phase 5 fractional Kelly sizing, and Phase 6 the paper-trading ledger. Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top. `build_matchup_vectors` turns that history into one 90-length vector per slate game. `simulate_slate` draws those games and returns empirical margin, total, and player distributions. `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus. `size_book` turns that `EdgeBook` into a bankroll-capped slip. `run_slate` chains those four steps. The ledger records the slip, the closing sharp price, and the settled pnl.
 
 ## layout
 
@@ -16,6 +16,7 @@ src/
                     distributions, engine
   markets/          config, schema, odds, devig, ev
   sizing/           config, schema, kelly, portfolio
+  pipeline/         schema, grade, ledger, runner, cli
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -43,10 +44,12 @@ tests/
   test_sizing_kelly.py
   test_sizing_portfolio.py
   test_sizing_acceptance.py
+  test_pipeline_acceptance.py
 data/               gitignored
   nba.duckdb
   parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
   raw_cache/{game_details,overrides,pbp,schedule}/
+  ledger/date=*/bets.parquet
 ```
 
 ## setup
@@ -171,10 +174,25 @@ print(slip.slate_stake_pct, len(slip.bets))
 
 A -110 price (`d = 21/11`) and a 55% win is full Kelly 0.055 and quarter-Kelly 0.01375.
 
+## pipeline
+
+```bash
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
+python -m src.pipeline.cli close --date 2024-11-20 --snapshot close.json
+python -m src.pipeline.cli grade --date 2024-11-20
+python -m src.pipeline.cli report --date 2024-11-20
+```
+
+`run` calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. `--offline` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. Live mode is the path that does. `--record` appends the slip. Stakes are copied and not resized.
+
+Tickets are one Parquet file per slate date, `data/ledger/date=YYYY-MM-DD/bets.parquet`. `date` is the hive key and is not stored in the file. A DuckDB view named `ledger` reads it back as `target_date`. The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op.
+
+`record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`. `close` de-vigs the closing pairs with the sharp weights and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` settles against lake scores: a win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` prints tickets, settled counts, stake, pnl, ROI, and mean CLV.
+
 ## tests
 
 ```bash
 pytest
 ```
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket.
