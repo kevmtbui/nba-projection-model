@@ -29,11 +29,12 @@ Environment variables are read at call time. Offline commands and `pytest` leave
 | Variable | Use |
 | --- | --- |
 | `ODDS_API_KEY` | Live `run`. Sent to `https://api.the-odds-api.com/v4`. |
-| `DISCORD_WEBHOOK_URL` | Default `--discord` route. `POST` this URL. |
-| `DISCORD_BOT_TOKEN` | With `DISCORD_CHANNEL_ID`, posts as a bot instead of the webhook. |
+| `DISCORD_WEBHOOK_URL` | Private tracking channel. `run`, `grade`, and `report` with `--discord` `POST` here: dollar stakes, EV, edge, and any `--charts` PNGs. |
+| `DISCORD_PICKS_WEBHOOK_URL` | Optional public picks channel. `run --discord` also posts a unit-sized card here (`1u` = 1% of bankroll). `grade` and `report` stay on the tracking webhook. |
+| `DISCORD_BOT_TOKEN` | With `DISCORD_CHANNEL_ID`, posts the tracking card as a bot instead of `DISCORD_WEBHOOK_URL`. |
 | `DISCORD_CHANNEL_ID` | Channel id for that bot route. |
 
-`--discord-url` overrides the webhook for one command. If both the bot pair and the webhook are set, the bot route wins unless `--discord-url` is passed.
+`--discord-url` overrides the tracking webhook for one command. It does not redirect the picks card. If both the bot pair and `DISCORD_WEBHOOK_URL` are set, the bot route wins for the tracking post unless `--discord-url` is passed. The picks card always uses `DISCORD_PICKS_WEBHOOK_URL`.
 
 Local storage is created on first use under `data/` (gitignored). Paths are `src/config.py`.
 
@@ -42,6 +43,7 @@ data/nba.duckdb
 data/parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
 data/raw_cache/{game_details,overrides,pbp,schedule}/
 data/ledger/date=*/bets.parquet
+data/reports/date=YYYY-MM-DD/<game_id>_projections.png
 ```
 
 `data/parquet/` is the hive lake. `season` and `game_date` are partition keys and are not stored inside the Parquet files. `data/ledger/` is one `bets.parquet` per slate date. The DuckDB view `ledger` reads the hive key `date` back as `target_date`.
@@ -68,21 +70,31 @@ nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median <
 
 Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
 
+`--show-players` prints a box score under the slip for every simulated game. Players are grouped by team and sorted by projected minutes. Minutes, PTS, REB, AST, 3PM, and PRA are the means of that player's draws. `--charts` writes one dark-mode PNG per game to `data/reports/date=YYYY-MM-DD/<game_id>_projections.png`. `--reports` replaces that `data/reports` root and keeps the same `date=YYYY-MM-DD/<game_id>_projections.png` layout underneath. Each chart shows the top 8 players per team (mean PTS, REB, and AST, with the 25th–75th percentile range) and the home and away score distributions. The Pinnacle spread and total are marked when that snapshot has them; otherwise the chart uses the median posted line. matplotlib is a package dependency and uses the Agg backend.
+
 ```bash
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --n-sims 2000 --seed 0 --record
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --show-players
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --charts
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --show-players --charts
 python -m src.pipeline.cli close --date 2024-11-20 --snapshot tests/fixtures/odds/slate.json
 python -m src.pipeline.cli grade --date 2024-11-20
 python -m src.pipeline.cli report
 python -m src.pipeline.cli report --date 2024-11-20
 ```
 
-Live `run` needs `ODDS_API_KEY` and a lake with history before that date. `--discord` on `run`, `grade`, and `report` posts the summary. `--offline` from this CLI does not open a Discord socket.
+Live `run` needs `ODDS_API_KEY` and a lake with history before that date. `--discord` on `run`, `grade`, and `report` posts the private tracking summary to `DISCORD_WEBHOOK_URL` (or the bot route). That card keeps the bankroll, dollar stake, expected profit, EV, and edge. `--charts` together with `--discord` attaches those PNGs on that same tracking post. `grade --discord` and `report --discord` post dollar pnl there and nowhere else. `--offline` from this CLI does not open a Discord socket.
+
+When `DISCORD_PICKS_WEBHOOK_URL` is set, `run --discord` also posts a public picks card to that webhook. Stakes are units (`1u` = 1% of bankroll), so the dollar bankroll is not on the card. Each pick shows the matchup and Eastern tip time when the snapshot has one, the bold book price, the unit size, a confidence tier, book American odds versus model fair American odds, EV%, edge%, and the simulated score (`AWAY 108.4 - HOME 110.1 | Total: 218.5`). Confidence is `High` when EV is at least 4% or edge is at least 2.5%, `Medium` when EV is at least 2.5% or edge is at least 1.5%, and `Standard` otherwise. More than 20 picks continue on the next embed. If `DISCORD_PICKS_WEBHOOK_URL` is unset, the public post is skipped.
 
 ```bash
 export ODDS_API_KEY=...
 export DISCORD_WEBHOOK_URL=...
+export DISCORD_PICKS_WEBHOOK_URL=...
+python -m src.pipeline.cli run --date YYYY-MM-DD --bankroll 10000 --record --discord --show-players --charts
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --record
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --charts --record
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --discord-url https://discord.com/api/webhooks/...
 python -m src.pipeline.cli grade --date 2024-11-20 --discord
 python -m src.pipeline.cli report --date 2024-11-20 --discord
@@ -90,7 +102,7 @@ python -m src.pipeline.cli report --date 2024-11-20 --discord
 
 `close` de-vigs a local closing snapshot (`--method` default `multiplicative`, `--aggregation` default `weighted`) and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` reads final scores from `data/parquet/`. A win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` with no date sums every partition: tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
-The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Embeds stop at 10 and at 6,000 characters. `--ledger` and `--lake` override `data/ledger` and `data/parquet` for one command.
+The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Tracking embeds stop at 10 and at 6,000 characters. The picks card pages at 20 bets, under Discord's 25-field limit, and a picks message still stops at 10 embeds and 6,000 characters. Chart files travel with the tracking slip as `multipart/form-data`, ten PNGs per message. They are not attached to the picks card. `--ledger` and `--lake` override `data/ledger` and `data/parquet` for one command.
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`.
 
@@ -157,7 +169,7 @@ src/
                     distributions, engine
   markets/          config, schema, odds, devig, ev
   sizing/           config, schema, kelly, portfolio
-  pipeline/         schema, grade, ledger, runner, cli, discord
+  pipeline/         schema, grade, ledger, runner, cli, discord, boxscore, charts
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -187,6 +199,7 @@ tests/
   test_sizing_acceptance.py
   test_pipeline_acceptance.py
   test_pipeline_discord.py
+  test_pipeline_projections.py
 ```
 
 ## features
@@ -228,4 +241,4 @@ American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American
 
 ## tests
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket. `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, and the 10-embed cap through a mock transport.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket. `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, the 10-embed cap, and the picks card (units, the second webhook, and no picks post when `DISCORD_PICKS_WEBHOOK_URL` is unset) through a mock transport. `test_pipeline_projections.py` checks `--show-players` tables and `--charts` PNGs on the offline fixture, including the multipart chart attachment on the tracking webhook and the picks card on `DISCORD_PICKS_WEBHOOK_URL`.

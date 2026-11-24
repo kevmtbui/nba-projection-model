@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -187,6 +188,7 @@ def test_fixture_normalizes_each_market() -> None:
     assert moneyline.overround == pytest.approx(5 / 7 + 10 / 31 - 1.0)
     assert moneyline.home_team == "Boston Celtics"
     assert moneyline.away_team == "Philadelphia 76ers"
+    assert moneyline.commence_time == datetime(2024, 11, 20, 0, 30, tzinfo=timezone.utc)
 
     spread = _one(pairs, book="pinnacle", market=MarketKey.spreads, line=-6.5, subject=None)
     assert [outcome.line for outcome in spread.outcomes] == [-6.5, 6.5]

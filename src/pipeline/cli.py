@@ -9,8 +9,10 @@ from pathlib import Path
 
 import httpx
 
+from src.config import REPORTS_DIR
 from src.markets import load_snapshot, normalize
-from src.pipeline.discord import post_report, post_slip
+from src.pipeline.boxscore import format_player_box_scores
+from src.pipeline.discord import picks_webhook, post_picks, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
 from src.pipeline.runner import run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
@@ -38,6 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--n-sims", type=int, default=N_SIMS)
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
+    run.add_argument("--show-players", action="store_true", help="Print simulated player box scores")
+    run.add_argument("--charts", action="store_true", help="Write a projection PNG for each game")
+    run.add_argument("--reports", type=Path, default=None, help="Chart root. Default: data/reports")
     _discord_args(run)
 
     close = sub.add_parser("close", parents=[common], help="Stamp closing sharp probabilities")
@@ -70,6 +75,25 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             seed=args.seed,
         )
         _print_slip(priced.slip)
+        if args.show_players:
+            table = format_player_box_scores(priced.simulations, priced.slate, priced.pairs)
+            if table:
+                print()
+                print(table)
+        chart_paths: list[Path] = []
+        if args.charts:
+            from src.pipeline.charts import write_projection_charts
+
+            chart_paths = write_projection_charts(
+                priced.simulations,
+                slate=priced.slate,
+                pairs=priced.pairs,
+                root=args.reports if args.reports is not None else REPORTS_DIR,
+            )
+            if chart_paths:
+                print()
+            for path in chart_paths:
+                print(f"chart={path}")
         if args.record:
             inserted = record_slip(
                 priced.slip,
@@ -79,7 +103,21 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             )
             print(f"recorded={len(inserted)}")
         if _wants_discord(args, client):
-            post_slip(priced.slip, url=args.discord_url, client=client)
+            post_slip(
+                priced.slip,
+                url=args.discord_url,
+                client=client,
+                files=chart_paths if args.charts else None,
+            )
+            picks_url = picks_webhook()
+            if picks_url:
+                post_picks(
+                    priced.slip,
+                    url=picks_url,
+                    client=client,
+                    pairs=priced.pairs,
+                    simulations=priced.simulations,
+                )
         return 0
 
     if args.command == "close":

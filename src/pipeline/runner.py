@@ -13,9 +13,10 @@ from src.config import PROJECT_ROOT
 from src.features import build_matchup_vectors
 from src.features.schema import MatchupSlate
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
-from src.markets.schema import EdgeBook
+from src.markets.schema import EdgeBook, MarketPair
 from src.simulation import simulate_slate
 from src.simulation.config import N_SIMS
+from src.simulation.schema import SlateSimulation
 from src.sizing import size_book
 from src.sizing.schema import BetSlip, SizingConfig
 from src.storage import ParquetLake
@@ -25,10 +26,17 @@ DEFAULT_SNAPSHOT = PROJECT_ROOT / "tests" / "fixtures" / "odds" / "slate.json"
 
 @dataclass(frozen=True)
 class SlateRun:
-    """Sized slip and the edge book it was cut from. Stakes are not resized later."""
+    """Sized slip and the edge book it was cut from. Stakes are not resized later.
+
+    ``simulations``, ``slate``, and ``pairs`` are the same objects the slip was
+    priced from. Box scores and charts read them and do not redraw the slate.
+    """
 
     slip: BetSlip
     edge_book: EdgeBook
+    simulations: SlateSimulation | None = None
+    slate: MatchupSlate | None = None
+    pairs: tuple[MarketPair, ...] = ()
 
 
 def run_slate(
@@ -48,14 +56,21 @@ def run_slate(
     matchup = _matchup(target_date, store, slate)
     simulations = simulate_slate(matchup, lake=store, n_sims=n_sims, seed=seed)
     snapshot = _snapshot(offline=offline, snapshot_path=snapshot_path)
+    pairs = normalize(snapshot)
     book = filter_edges(
         simulations,
-        normalize(snapshot),
+        pairs,
         books=ONTARIO_BOOKS,
         target_date=target_date,
     )
     slip = size_book(book, bankroll=bankroll, config=config)
-    return SlateRun(slip=slip, edge_book=book)
+    return SlateRun(
+        slip=slip,
+        edge_book=book,
+        simulations=simulations,
+        slate=matchup,
+        pairs=tuple(pairs),
+    )
 
 
 def _matchup(target_date: date, lake: ParquetLake, slate: MatchupSlate | None) -> MatchupSlate:

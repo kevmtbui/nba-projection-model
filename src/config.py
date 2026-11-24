@@ -10,6 +10,7 @@ PARQUET_DIR = DATA_DIR / "parquet"
 RAW_CACHE_DIR = DATA_DIR / "raw_cache"
 DUCKDB_PATH = DATA_DIR / "nba.duckdb"
 LEDGER_DIR = DATA_DIR / "ledger"
+REPORTS_DIR = DATA_DIR / "reports"
 
 # NBA Stats / data.nba endpoints are sensitive to burst traffic.
 DEFAULT_REQUESTS_PER_SECOND = 1.5

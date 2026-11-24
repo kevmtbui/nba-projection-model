@@ -383,6 +383,7 @@ def _assemble(
         subject=subject,
         home_team=event.home_team,
         away_team=event.away_team,
+        commence_time=event.commence_time,
         outcomes=ordered,
         overround=ordered[0].p_raw + ordered[1].p_raw - 1.0,
     )

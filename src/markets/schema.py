@@ -181,6 +181,7 @@ class MarketPair(BaseModel):
     subject: str | None = None
     home_team: str = Field(min_length=1)
     away_team: str = Field(min_length=1)
+    commence_time: datetime | None = None
     outcomes: list[BookOutcome] = Field(min_length=2, max_length=2)
     overround: float
 
