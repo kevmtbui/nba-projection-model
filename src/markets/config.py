@@ -15,6 +15,18 @@ SHARP_WEIGHTS = {
     "betcris": 0.10,
 }
 
+# Retail books a bettor can place. Sharp offshore books stay in the consensus.
+ONTARIO_BOOKS = (
+    "fanduel",
+    "draftkings",
+    "betmgm",
+    "bet365",
+    "pointsbetus",
+    "thescorebet",
+    "caesars",
+    "northstarbets",
+)
+
 # brentq / newton tolerance for the power and Shin roots.
 SOLVER_XTOL = 1e-14
 SOLVER_MAXITER = 100

@@ -1,6 +1,8 @@
 """Multi-book odds, de-vigging, and EV filtering."""
 
+from src.markets.config import ONTARIO_BOOKS
 from src.markets.devig import DevigError, consensus, devig
+from src.markets.ev import expected_value, filter_edges, model_edge, outcome_probabilities
 from src.markets.odds import (
     OddsClient,
     QuotedPrice,
@@ -39,6 +41,7 @@ __all__ = [
     "MarketPair",
     "OddsClient",
     "OddsFormat",
+    "ONTARIO_BOOKS",
     "OddsSnapshot",
     "OutcomeProbability",
     "QuotedPrice",
@@ -47,6 +50,10 @@ __all__ = [
     "consensus",
     "decimal_to_raw",
     "devig",
+    "expected_value",
+    "filter_edges",
+    "model_edge",
+    "outcome_probabilities",
     "implied_from_american",
     "load_snapshot",
     "normalize",
