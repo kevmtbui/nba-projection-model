@@ -1,15 +1,18 @@
-"""Discord embeds for a sized slip and a settled ledger.
+"""Discord embeds for a sized slip, the simulated slate, and a settled ledger.
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
 A message holds at most 10 embeds and 6,000 characters. HTTP 429 waits
-``retry_after`` seconds, then tries again. PNG attachments ride along as
-``multipart/form-data`` on that same post, ten files at a time.
+``retry_after`` seconds, then tries again. The tracking post includes one
+embed per simulated game (score, spread, draw win rates, and the top-five
+minute ranges) even when the slip has no bets. PNG attachments ride along
+as ``multipart/form-data`` on that same post, ten files at a time.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts a second,
-unit-sized card there. ``grade`` and ``report`` stay on the tracking route.
-That card pages at 20 bets so it stays under Discord's 25-field cap, and a
-message still stops at 10 embeds and 6,000 characters.
+unit-sized card there when the slip has at least one bet. An empty slip
+does not call that webhook. ``grade`` and ``report`` stay on the tracking
+route. That card pages at 20 bets so it stays under Discord's 25-field cap,
+and a message still stops at 10 embeds and 6,000 characters.
 """
 
 from __future__ import annotations
@@ -27,9 +30,11 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from src.features.schema import MatchupSlate
 from src.markets.schema import MarketKey, MarketPair, Side
+from src.pipeline.boxscore import PlayerAverage, game_boxes
 from src.pipeline.schema import LedgerReport
-from src.simulation.schema import SlateSimulation
+from src.simulation.schema import GameSimulation, SlateSimulation
 from src.sizing.schema import BetRecommendation, BetSlip
 
 WEBHOOK_ENV = "DISCORD_WEBHOOK_URL"
@@ -40,7 +45,10 @@ API_MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
 
 _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
+_MAX_FIELD = 1024
 _MAX_FILES = 10
+_TOP_PLAYERS = 5
+_NAME_WIDTH = 22
 _ATTEMPTS = 3
 _COLOR = 0x2F6F4E
 # Discord allows 25 fields. Twenty bets leaves the summary in the description.
@@ -67,15 +75,82 @@ def report_embeds(report: LedgerReport) -> list[dict[str, Any]]:
     return _fit([_report_embed(report)])
 
 
+def projection_embeds(
+    simulations: SlateSimulation | None,
+    *,
+    slate: MatchupSlate | None = None,
+    pairs: Sequence[MarketPair] = (),
+) -> list[dict[str, Any]]:
+    """One embed per simulated game. An empty slate returns no embeds.
+
+    Win rates are the draw frequencies stored on the margin distribution
+    (``summarize`` counts them off ``GameDraws``). Each team field is a
+    monospace block of the five highest-minute players and stays within
+    Discord's 1,024-character field cap.
+    """
+    if simulations is None or not simulations.games:
+        return []
+    boxes = {box.game_id: box for box in game_boxes(simulations, slate, pairs)}
+    embeds: list[dict[str, Any]] = []
+    for game_id in sorted(simulations.games):
+        game = simulations.games[game_id]
+        box = boxes[game_id]
+        away = _side_abbr(box.away.label, box.away.team_id)
+        home = _side_abbr(box.home.label, box.home.team_id)
+        fields = [
+            field
+            for field in (
+                _player_field(away, box.away.players),
+                _player_field(home, box.home.players),
+            )
+            if field is not None
+        ]
+        embeds.append(
+            {
+                "title": _clip(f"{away} @ {home}", 256),
+                "description": _clip(_projection_summary(game, away, home), 4096),
+                "color": _COLOR,
+                "fields": fields,
+            }
+        )
+    return embeds
+
+
+def tracking_embeds(
+    slip: BetSlip,
+    *,
+    simulations: SlateSimulation | None = None,
+    slate: MatchupSlate | None = None,
+    pairs: Sequence[MarketPair] = (),
+) -> list[dict[str, Any]]:
+    """Slip card plus one projection embed per simulated game."""
+    return [
+        *slip_embeds(slip),
+        *projection_embeds(simulations, slate=slate, pairs=pairs),
+    ]
+
+
 def post_slip(
     slip: BetSlip,
     *,
     url: str | None = None,
     client: httpx.Client | None = None,
     files: Sequence[Path] | None = None,
+    simulations: SlateSimulation | None = None,
+    slate: MatchupSlate | None = None,
+    pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST the slip embeds. ``files`` are PNG charts sent with the embed."""
-    return post_embeds(slip_embeds(slip), url=url, client=client, files=files)
+    """POST the tracking card. ``files`` are PNG charts sent with the embeds.
+
+    Simulated games are included when ``simulations`` is set, including a
+    slip that sized zero bets. Charts stay on this route.
+    """
+    return post_embeds(
+        tracking_embeds(slip, simulations=simulations, slate=slate, pairs=pairs),
+        url=url,
+        client=client,
+        files=files,
+    )
 
 
 def post_report(
@@ -125,12 +200,15 @@ def post_picks(
     client: httpx.Client | None = None,
     pairs: Sequence[MarketPair] = (),
     simulations: SlateSimulation | None = None,
-) -> httpx.Response:
+) -> httpx.Response | None:
     """POST the member card. Charts and the ledger stay on the tracking route.
 
     ``url`` defaults to ``DISCORD_PICKS_WEBHOOK_URL``. The bot token is not
-    used: this post is the picks webhook only.
+    used: this post is the picks webhook only. A slip with no bets returns
+    without a request.
     """
+    if not slip.bets:
+        return None
     embeds = picks_embeds(slip, pairs=pairs, simulations=simulations)
     if not embeds:
         raise DiscordError("nothing to post")
@@ -172,13 +250,19 @@ def post_embeds(
     target, headers = _route(url)
     owns = client is None
     http = client if client is not None else httpx.Client(timeout=10.0)
+    embed_batches = _message_batches(embeds)
+    file_chunks = _chunks(paths, _MAX_FILES)
     try:
-        if not paths:
-            return _send(http, target, {"embeds": embeds}, headers)
         first: httpx.Response | None = None
-        for index, chunk in enumerate(_chunks(paths, _MAX_FILES)):
-            payload = _file_payload(embeds if index == 0 else None, chunk)
-            response = _send(http, target, payload, headers, files=chunk)
+        posts = max(len(embed_batches), len(file_chunks), 1)
+        for index in range(posts):
+            batch = embed_batches[index] if index < len(embed_batches) else None
+            chunk = file_chunks[index] if index < len(file_chunks) else None
+            if chunk:
+                payload = _file_payload(batch, chunk)
+                response = _send(http, target, payload, headers, files=chunk)
+            else:
+                response = _send(http, target, {"embeds": batch or []}, headers)
             if first is None:
                 first = response
         if first is None:
@@ -236,6 +320,101 @@ def _report_embed(report: LedgerReport) -> dict[str, Any]:
             _field("Mean CLV", _pct(report.mean_clv)),
         ],
     }
+
+
+def _projection_summary(game: GameSimulation, away: str, home: str) -> str:
+    spread = _signed_number(game.margin.fair_home_spread)
+    return "\n".join(
+        (
+            f"{away} {game.away_total.mean:.1f} - {home} {game.home_total.mean:.1f}",
+            f"Total {game.total.mean:.1f}",
+            f"Spread {home} {spread}",
+            (
+                f"{home} {game.margin.home_win_prob:.1%} vs "
+                f"{away} {game.margin.away_win_prob:.1%}"
+            ),
+        )
+    )
+
+
+def _player_field(label: str, players: Sequence[PlayerAverage]) -> dict[str, Any] | None:
+    shown = list(players[:_TOP_PLAYERS])
+    if not shown:
+        return None
+    width = min(_NAME_WIDTH, max(len(player.player_name) for player in shown))
+    lines = [_player_line(player, width) for player in shown]
+    return _field(label, _code_block(lines), inline=False)
+
+
+def _player_line(player: PlayerAverage, width: int) -> str:
+    name = _display_name(player.player_name, width)
+    return (
+        f"{name}  {player.points:.1f} ({_iqr(player.points_p25, player.points_p75)}) | "
+        f"{player.rebounds:.1f} ({_iqr(player.rebounds_p25, player.rebounds_p75)}) | "
+        f"{player.assists:.1f} ({_iqr(player.assists_p25, player.assists_p75)})"
+    )
+
+
+def _display_name(name: str, width: int) -> str:
+    if len(name) <= width:
+        return name.ljust(width)
+    if width <= 3:
+        return name[:width]
+    return name[: width - 3] + "..."
+
+
+def _iqr(low: float, high: float) -> str:
+    return f"{_bound(low)}-{_bound(high)}"
+
+
+def _bound(value: float) -> str:
+    return str(int(round(value)))
+
+
+def _code_block(lines: list[str]) -> str:
+    kept: list[str] = []
+    for line in lines:
+        if len(_fence([*kept, line])) > _MAX_FIELD:
+            break
+        kept.append(line)
+    if kept:
+        return _fence(kept)
+    room = _MAX_FIELD - len("```\n\n```")
+    return _fence([_clip(lines[0], max(room, 0))]) if lines else "```\n```"
+
+
+def _fence(lines: list[str]) -> str:
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def _side_abbr(label: str, team_id: int | None) -> str:
+    mapped = _tricode(label)
+    if mapped and mapped != label:
+        return mapped
+    if mapped and 2 <= len(mapped) <= 4 and mapped.isalpha() and mapped.isupper():
+        return mapped
+    by_id = _abbr_for_id(team_id)
+    if by_id:
+        return by_id
+    return mapped or "TEAM"
+
+
+def _abbr_for_id(team_id: int | None) -> str | None:
+    if team_id is None:
+        return None
+    return _team_abbreviations().get(int(team_id))
+
+
+def _team_abbreviations() -> dict[int, str]:
+    global _ABBR_BY_ID
+    if _ABBR_BY_ID is None:
+        from nba_api.stats.static import teams as team_static
+
+        _ABBR_BY_ID = {int(row["id"]): str(row["abbreviation"]) for row in team_static.get_teams()}
+    return _ABBR_BY_ID
+
+
+_ABBR_BY_ID: dict[int, str] | None = None
 
 
 def _selection(bet: BetRecommendation) -> str:

@@ -112,9 +112,12 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
                 url=args.discord_url,
                 client=client,
                 files=chart_paths if args.charts else None,
+                simulations=priced.simulations,
+                slate=priced.slate,
+                pairs=priced.pairs,
             )
             picks_url = picks_webhook()
-            if picks_url:
+            if picks_url and priced.slip.bets:
                 post_picks(
                     priced.slip,
                     url=picks_url,

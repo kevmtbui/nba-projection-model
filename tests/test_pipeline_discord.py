@@ -5,19 +5,31 @@ from __future__ import annotations
 import json
 import socket
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 import httpx
 import pytest
 
+from src.features.schema import MatchupSlate, MatchupVector
 from src.markets.odds import american_to_decimal, implied_from_american
 from src.markets.schema import BookOutcome, MarketKey, MarketPair, Side
 from src.pipeline.cli import main
-from src.pipeline.discord import picks_embeds, post_picks, post_report, post_slip, report_embeds, slip_embeds
+from src.pipeline.discord import (
+    picks_embeds,
+    post_picks,
+    post_report,
+    post_slip,
+    projection_embeds,
+    report_embeds,
+    slip_embeds,
+)
 from src.simulation.schema import (
     GameSimulation,
     MarginDistribution,
+    PlayerStatDistribution,
     QuantileSet,
     SlateSimulation,
+    StatSummary,
     TeamTotalDistribution,
     TotalDistribution,
 )
@@ -317,25 +329,14 @@ def test_run_posts_the_public_card_only_when_the_picks_webhook_is_set(
             client=client,
         ) == 0
     urls = [str(request.url) for request in seen]
-    assert urls == [
-        "https://discord.com/api/v10/channels/42/messages",
-        PICKS,
-        "https://discord.com/api/v10/channels/42/messages",
-        "https://discord.com/api/v10/channels/42/messages",
-    ]
-    assert seen[0].headers["authorization"] == "Bot secret"
-    assert "authorization" not in seen[1].headers
-    public = json.loads(seen[1].content)
-    card = public["embeds"][0]
-    public_text = json.dumps(public)
-    assert card["title"] == "NBA Model Picks — 2024-11-20"
-    assert card["description"].startswith("Picks: 0 |")
-    assert card["footer"]["text"] == "1u = 1% bankroll • Lines verified at post time"
-    assert "$" not in public_text
-    assert b"\x89PNG" not in seen[1].content
+    bot = "https://discord.com/api/v10/channels/42/messages"
+    assert urls == [bot, bot, bot]
+    assert all(request.headers["authorization"] == "Bot secret" for request in seen)
     private = json.dumps(json.loads(seen[0].content))
     assert "$10,000.00" in private
-    ledger = json.dumps(json.loads(seen[2].content))
+    assert "NBA Model Picks" not in private
+    assert "0 bets" in private
+    ledger = json.dumps(json.loads(seen[1].content))
     assert "Ledger" in ledger
     assert "NBA Model Picks" not in ledger
 
@@ -374,6 +375,159 @@ def test_post_picks_uses_the_picks_webhook_without_opening_a_socket(
     assert [len(embed["fields"]) for embed in embeds] == [20, 1]
 
 
+def test_projection_embeds_show_score_confidence_and_iqr() -> None:
+    slate, simulations, pairs = _projected_slate()
+    embeds = projection_embeds(simulations, slate=slate, pairs=pairs)
+    assert len(embeds) == 1
+    embed = embeds[0]
+    assert embed["title"] == "PHI @ BOS"
+    assert embed["description"] == "\n".join(
+        (
+            "PHI 109.0 - BOS 115.5",
+            "Total 224.5",
+            "Spread BOS -6.5",
+            "BOS 62.0% vs PHI 35.0%",
+        )
+    )
+    fields = {field["name"]: field["value"] for field in embed["fields"]}
+    assert set(fields) == {"PHI", "BOS"}
+    assert "Jayson Tatum   22.4 (18-27) | 6.1 (4-8) | 4.8 (3-6)" in fields["BOS"]
+    assert "Joel Embiid" in fields["PHI"]
+    assert "Payton Pritchard" not in fields["BOS"]
+    assert "Two Way" not in fields["PHI"]
+    assert fields["BOS"].count("\n") == 6
+    for value in fields.values():
+        assert value.startswith("```\n")
+        assert value.endswith("\n```")
+        assert len(value) <= 1024
+    assert _measure([embed]) <= 6000
+
+
+def test_projection_fields_stay_inside_discord_limits() -> None:
+    _slate, simulations, pairs = _projected_slate(name="N" * 400)
+    embeds = projection_embeds(simulations, slate=_slate, pairs=pairs)
+    blob = json.dumps(embeds)
+    assert "N" * 400 not in blob
+    assert "..." in blob
+    for embed in embeds:
+        assert _measure([embed]) <= 6000
+        for field in embed["fields"]:
+            assert len(field["name"]) <= 256
+            assert len(field["value"]) <= 1024
+
+
+def test_zero_bet_slate_posts_game_embeds_and_keeps_picks_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", WEBHOOK)
+    monkeypatch.setenv("DISCORD_PICKS_WEBHOOK_URL", PICKS)
+    slate, simulations, pairs = _projected_slate()
+    slip = _empty_slip()
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        posted = post_slip(
+            slip,
+            client=client,
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+        )
+        assert post_picks(slip, client=client, pairs=pairs, simulations=simulations) is None
+    assert posted.status_code == 204
+    assert [str(request.url) for request in seen] == [WEBHOOK]
+    body = json.loads(seen[0].content)
+    assert body["embeds"][0]["description"] == "0 bets"
+    titles = [embed["title"] for embed in body["embeds"]]
+    assert "PHI @ BOS" in titles
+    assert "NBA Model Picks" not in json.dumps(body)
+    assert all(len(body["embeds"]) <= 10 for _request in seen)
+    assert _measure(body["embeds"]) <= 6000
+
+
+def test_projection_embeds_batch_at_ten_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slate, simulations, pairs = _projected_slate(games=11)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(
+            _empty_slip(),
+            url=WEBHOOK,
+            client=client,
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+        )
+    assert len(seen) >= 2
+    titles: list[str] = []
+    for request in seen:
+        body = json.loads(request.content)
+        assert len(body["embeds"]) <= 10
+        assert _measure(body["embeds"]) <= 6000
+        for embed in body["embeds"]:
+            titles.append(embed["title"])
+            for field in embed.get("fields") or []:
+                assert len(field["value"]) <= 1024
+    assert titles.count("PHI @ BOS") == 11
+    assert titles[0].startswith("Slate ")
+
+
+def test_projection_pngs_upload_as_multipart_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slate, simulations, pairs = _projected_slate()
+    paths = []
+    for index in range(11):
+        path = tmp_path / f"game{index:02d}_projections.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes([index]))
+        paths.append(path)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(
+            _empty_slip(),
+            url=WEBHOOK,
+            client=client,
+            files=paths,
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+        )
+    assert len(seen) == 2
+    first, second = seen
+    assert first.headers["content-type"].startswith("multipart/form-data")
+    assert second.headers["content-type"].startswith("multipart/form-data")
+    assert b"payload_json" in first.content
+    assert b"PHI @ BOS" in first.content
+    assert b"62.0%" in first.content
+    assert b"22.4 (18-27)" in first.content
+    assert first.content.count(b'name="files[') == 10
+    assert b'name="files[0]"' in first.content
+    assert b"\x89PNG" in first.content
+    assert b"projection charts" in second.content
+    assert b"PHI @ BOS" not in second.content
+    assert second.content.count(b'name="files[') == 1
+
+
 def _measure(embeds: list[dict]) -> int:
     total = 0
     for embed in embeds:
@@ -384,6 +538,137 @@ def _measure(embeds: list[dict]) -> int:
         for field in embed.get("fields") or []:
             total += len(field.get("name") or "") + len(field.get("value") or "")
     return total
+
+
+def _empty_slip() -> BetSlip:
+    config = SizingConfig(bankroll=BANKROLL)
+    return BetSlip(
+        target_date=TIP,
+        bankroll=BANKROLL,
+        config=config,
+        bets=[],
+        slate_stake_pct=0.0,
+        slate_stake_amount=0.0,
+        expected_profit=0.0,
+        games=[],
+    )
+
+
+def _projected_slate(
+    *,
+    games: int = 1,
+    name: str = "Jayson Tatum",
+) -> tuple[MatchupSlate, SlateSimulation, list[MarketPair]]:
+    home_id = 1610612738
+    away_id = 1610612755
+    vectors: dict[str, MatchupVector] = {}
+    simulated: dict[str, GameSimulation] = {}
+    for index in range(games):
+        game_id = f"{int(GAME_ID) + index:010d}"
+        vectors[game_id] = MatchupVector(
+            game_id=game_id,
+            season="2024-25",
+            home_team_id=home_id,
+            away_team_id=away_id,
+        )
+        simulated[game_id] = GameSimulation(
+            game_id=game_id,
+            n_sims=32,
+            seed=index,
+            margin=MarginDistribution(
+                mean=6.5,
+                quantiles=QuantileSet(q=[0.5], value=[6.5]),
+                median_home_margin=6.5,
+                fair_home_spread=-6.5,
+                home_win_prob=0.62,
+                away_win_prob=0.35,
+                tie_prob=0.03,
+                margin_points=[6],
+                margin_pmf=[1.0],
+            ),
+            total=_total(224.5),
+            home_total=_team_total("home", 115.5),
+            away_total=_team_total("away", 109.0),
+            players=_rotation(home_id, away_id, name if index == 0 else f"Starter {index}"),
+        )
+    slate = MatchupSlate(target_date=TIP, feature_cutoff=TIP, games=vectors)
+    return slate, SlateSimulation(target_date=TIP, games=simulated), []
+
+
+def _rotation(home_id: int, away_id: int, star: str) -> list[PlayerStatDistribution]:
+    home = [
+        (star, 36.0, 22.4, 18.0, 27.0, 6.1, 4.0, 8.0, 4.8, 3.0, 6.0),
+        ("Jaylen Brown", 34.0, 20.0, 16.0, 24.0, 5.0, 3.0, 7.0, 3.0, 2.0, 4.0),
+        ("Derrick White", 32.0, 15.0, 11.0, 19.0, 4.0, 3.0, 5.0, 5.0, 3.0, 7.0),
+        ("Jrue Holiday", 30.0, 12.0, 8.0, 16.0, 5.0, 3.0, 7.0, 4.0, 2.0, 6.0),
+        ("Al Horford", 28.0, 9.0, 6.0, 12.0, 7.0, 5.0, 9.0, 2.0, 1.0, 3.0),
+        ("Payton Pritchard", 8.0, 6.0, 2.0, 10.0, 2.0, 1.0, 3.0, 1.0, 0.0, 2.0),
+    ]
+    away = [
+        ("Joel Embiid", 34.0, 28.0, 22.0, 34.0, 10.0, 8.0, 12.0, 4.0, 2.0, 6.0),
+        ("Tyrese Maxey", 36.0, 24.0, 18.0, 30.0, 4.0, 2.0, 6.0, 6.0, 4.0, 8.0),
+        ("Paul George", 32.0, 18.0, 14.0, 22.0, 5.0, 3.0, 7.0, 4.0, 2.0, 6.0),
+        ("Kelly Oubre", 28.0, 14.0, 10.0, 18.0, 5.0, 3.0, 7.0, 1.0, 0.0, 2.0),
+        ("Andre Drummond", 18.0, 8.0, 4.0, 12.0, 8.0, 6.0, 10.0, 1.0, 0.0, 2.0),
+        ("Two Way", 4.0, 3.0, 0.0, 6.0, 2.0, 1.0, 3.0, 1.0, 0.0, 2.0),
+    ]
+    players: list[PlayerStatDistribution] = []
+    for team_id, rows in ((home_id, home), (away_id, away)):
+        for offset, row in enumerate(rows):
+            person, minutes, points, p25, p75, reb, reb_lo, reb_hi, ast, ast_lo, ast_hi = row
+            players.append(
+                _distribution(
+                    1000 + team_id % 1000 + offset,
+                    team_id,
+                    person,
+                    minutes,
+                    points,
+                    p25,
+                    p75,
+                    reb,
+                    reb_lo,
+                    reb_hi,
+                    ast,
+                    ast_lo,
+                    ast_hi,
+                )
+            )
+    return players
+
+
+def _distribution(
+    player_id: int,
+    team_id: int,
+    name: str,
+    minutes: float,
+    points: float,
+    points_p25: float,
+    points_p75: float,
+    rebounds: float,
+    rebounds_p25: float,
+    rebounds_p75: float,
+    assists: float,
+    assists_p25: float,
+    assists_p75: float,
+) -> PlayerStatDistribution:
+    return PlayerStatDistribution(
+        player_id=player_id,
+        team_id=team_id,
+        player_name=name,
+        points=_range(points, points_p25, points_p75),
+        rebounds=_range(rebounds, rebounds_p25, rebounds_p75),
+        assists=_range(assists, assists_p25, assists_p75),
+        fg3m=_range(2.0, 1.0, 3.0),
+        pra=_range(points + rebounds + assists, points_p25, points_p75),
+        minutes=_range(minutes, max(0.0, minutes - 4.0), minutes),
+    )
+
+
+def _range(mean: float, low: float, high: float) -> StatSummary:
+    return StatSummary(
+        mean=mean,
+        quantiles=QuantileSet(q=[0.25, 0.50, 0.75], value=[low, mean, high]),
+    )
 
 
 def _slip(n: int, *, subject_len: int = 0) -> BetSlip:
