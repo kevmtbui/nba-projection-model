@@ -1,5 +1,6 @@
-"""Multi-book odds ingestion. De-vigging and EV filtering sit on these pairs."""
+"""Multi-book odds, de-vigging, and EV filtering."""
 
+from src.markets.devig import DevigError, consensus, devig
 from src.markets.odds import (
     OddsClient,
     QuotedPrice,
@@ -29,6 +30,7 @@ from src.markets.schema import (
 __all__ = [
     "BookOutcome",
     "ConsensusFair",
+    "DevigError",
     "DevigMethod",
     "Edge",
     "EdgeBook",
@@ -42,7 +44,9 @@ __all__ = [
     "QuotedPrice",
     "Side",
     "american_to_decimal",
+    "consensus",
     "decimal_to_raw",
+    "devig",
     "implied_from_american",
     "load_snapshot",
     "normalize",
