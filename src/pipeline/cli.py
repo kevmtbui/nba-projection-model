@@ -7,7 +7,10 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import httpx
+
 from src.markets import load_snapshot, normalize
+from src.pipeline.discord import post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
 from src.pipeline.runner import run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
@@ -35,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--n-sims", type=int, default=N_SIMS)
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
+    _discord_args(run)
 
     close = sub.add_parser("close", parents=[common], help="Stamp closing sharp probabilities")
     close.add_argument("--date", required=True, type=_parse_date)
@@ -44,13 +48,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     grade = sub.add_parser("grade", parents=[common], help="Settle one date against the lake")
     grade.add_argument("--date", required=True, type=_parse_date)
+    _discord_args(grade)
 
     report = sub.add_parser("report", parents=[common], help="Summarize the ledger")
     report.add_argument("--date", type=_parse_date, default=None)
+    _discord_args(report)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -> int:
     args = build_parser().parse_args(argv)
     lake = ParquetLake(args.lake) if args.lake is not None else ParquetLake()
     if args.command == "run":
@@ -72,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
                 root=args.ledger,
             )
             print(f"recorded={len(inserted)}")
+        if _wants_discord(args, client):
+            post_slip(priced.slip, url=args.discord_url, client=client)
         return 0
 
     if args.command == "close":
@@ -86,11 +94,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "grade":
-        _print_report(grade_settled(args.date, lake, root=args.ledger))
+        graded = grade_settled(args.date, lake, root=args.ledger)
+        _print_report(graded)
+        if _wants_discord(args, client):
+            post_report(graded, url=args.discord_url, client=client)
         return 0
 
     if args.command == "report":
-        _print_report(Ledger(args.ledger).report(args.date))
+        summary = Ledger(args.ledger).report(args.date)
+        _print_report(summary)
+        if _wants_discord(args, client):
+            post_report(summary, url=args.discord_url, client=client)
         return 0
     return 2
 
@@ -163,6 +177,20 @@ def _table(headers: list[str], rows: list[list[object]]) -> str:
     lines = [render(headers), render(["-" * width for width in widths])]
     lines.extend(render(row) for row in text)
     return "\n".join(lines)
+
+
+def _discord_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--discord", action="store_true", help="Post the summary embed")
+    parser.add_argument("--discord-url", default=None, help="Webhook URL override")
+
+
+def _wants_discord(args: argparse.Namespace, client: httpx.Client | None) -> bool:
+    """Offline runs stay local unless a caller passed an HTTP client with ``--discord``."""
+    if not getattr(args, "discord", False):
+        return False
+    if getattr(args, "offline", False) and client is None:
+        return False
+    return True
 
 
 def _parse_date(value: str) -> date:

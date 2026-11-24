@@ -16,7 +16,7 @@ src/
                     distributions, engine
   markets/          config, schema, odds, devig, ev
   sizing/           config, schema, kelly, portfolio
-  pipeline/         schema, grade, ledger, runner, cli
+  pipeline/         schema, grade, ledger, runner, cli, discord
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -45,6 +45,7 @@ tests/
   test_sizing_portfolio.py
   test_sizing_acceptance.py
   test_pipeline_acceptance.py
+  test_pipeline_discord.py
 data/               gitignored
   nba.duckdb
   parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
@@ -189,10 +190,12 @@ Tickets are one Parquet file per slate date, `data/ledger/date=YYYY-MM-DD/bets.p
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`. `close` de-vigs the closing pairs with the sharp weights and stamps `p_close_fair`. `clv_prob = p_close_fair - 1/decimal_odds`. `clv_ev = p_close_fair * decimal_odds - 1`. `grade` settles against lake scores: a win pays `stake_amount * (decimal_odds - 1)`, a push pays 0, and a loss pays `-stake_amount`. A missing score stays unsettled. `report` prints tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
+`--discord` on `run`, `grade`, and `report` posts that summary. `DISCORD_WEBHOOK_URL` is the default route. `DISCORD_BOT_TOKEN` and `DISCORD_CHANNEL_ID` post as a bot instead. `--offline` does not open that socket unless `--discord` is paired with an injected HTTP client. Embeds stop at 10 and at 6,000 characters.
+
 ## tests
 
 ```bash
 pytest
 ```
 
-`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket.
+`test_phase1_acceptance.py` seeds three seasons and checks the team-metrics query. `test_features_acceptance.py` checks that rewriting a slate day's scores, possessions, box scores, and tracking leaves the vector unchanged. `test_simulation_acceptance.py` checks a 10,000-draw replay, clip bounds on a null matchup, and that `run_game` plus `summarize` stays under 50ms. `test_markets_acceptance.py` checks a -110/-110 price at a 0.55 win probability (fair 0.50/0.50, EV +0.05), the -250/+210 solver order, and an offline slate whose `EdgeBook` keeps Ontario books on the sharp consensus. `test_sizing_acceptance.py` checks the same price at quarter-Kelly 0.01375, the sharp `min` anchor, same-game and slate caps, and a comoving draw pair. `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket. `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, and the 10-embed cap through a mock transport.
