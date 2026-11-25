@@ -62,6 +62,12 @@ class IngestionPipeline:
 
             async def _one(game: GameMeta) -> None:
                 async with sem:
+                    if _is_scheduled(game):
+                        logger.info(
+                            "Scheduled %s stays on the games partition",
+                            game.game_id,
+                        )
+                        return
                     possessions: list = []
                     boxes: list = []
                     try:
@@ -93,6 +99,14 @@ class IngestionPipeline:
         if refresh_views:
             self.store.init_schema()
         return stats
+
+
+def _is_scheduled(game: GameMeta) -> bool:
+    """Unplayed schedule rows are stored on ``games`` and not fetched again."""
+    status = (game.status or "").strip().lower()
+    if not status or "final" in status:
+        return False
+    return True
 
 
 async def run_backfill(

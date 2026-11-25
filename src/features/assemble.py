@@ -9,7 +9,7 @@ import polars as pl
 
 from src.features.adjust import team_adjusted_efg
 from src.features.context import matchup_context
-from src.features.io import scan_history, scan_slate
+from src.features.io import latest_available_season, scan_history, scan_slate
 from src.features.officials import crew_features
 from src.features.pace import expected_game_pace, team_pace_features
 from src.features.factors import team_factor_features
@@ -113,18 +113,24 @@ def _team_features(
     target_date: date,
 ) -> pl.DataFrame:
     parts: list[pl.DataFrame] = []
+    history_seasons = (
+        [] if games.is_empty() else games.get_column("season").to_list()
+    )
     for season in slate.get_column("season").unique().to_list():
         label = str(season)
+        # A 2026-27 slate with no played games still reads the latest season
+        # that is actually in the lake (2025-26, then 2024-25, then 2023-24).
+        source = latest_available_season(history_seasons, label)
         ids = _team_ids(slate.filter(pl.col("season") == season))
-        pace = team_pace_features(spine, season=label, target_date=target_date, team_ids=ids)
+        pace = team_pace_features(spine, season=source, target_date=target_date, team_ids=ids)
         factors = team_factor_features(
-            possessions, season=label, target_date=target_date, team_ids=ids
+            possessions, season=source, target_date=target_date, team_ids=ids
         )
         spatial = team_spatial_features(
             possessions,
             tracking,
             games,
-            season=label,
+            season=source,
             target_date=target_date,
             team_ids=ids,
         )
@@ -146,8 +152,13 @@ def _roster(
     target_date: date,
 ) -> pl.DataFrame:
     parts: list[pl.DataFrame] = []
+    history_seasons = (
+        [] if boxscores.is_empty() or "season" not in boxscores.columns
+        else boxscores.get_column("season").to_list()
+    )
     for season in slate.get_column("season").unique().to_list():
         label = str(season)
+        source = latest_available_season(history_seasons, label)
         matchups = slate.filter(pl.col("season") == season)
         parts.append(
             roster_features(
@@ -155,7 +166,7 @@ def _roster(
                 spine,
                 matchups,
                 availability,
-                season=label,
+                season=source,
                 target_date=target_date,
             )
         )

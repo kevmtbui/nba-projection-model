@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +40,12 @@ from src.markets.schema import (
     OddsSnapshot,
     Side,
 )
+
+
+# One try plus two retries. Backoff is 0.25s, then 0.5s.
+_TIMEOUT_RETRIES = 2
+_TIMEOUT_BACKOFF_SECONDS = 0.25
+_RETRYABLE_TIMEOUTS = (httpx.ReadTimeout, httpx.ConnectTimeout)
 
 
 @dataclass(frozen=True)
@@ -225,7 +232,7 @@ class OddsClient:
         fmt = OddsFormat(odds_format)
         if not markets:
             raise ValueError("at least one market is required")
-        response = self._client.get(
+        response = self._get_with_retries(
             path,
             params={
                 "apiKey": self.api_key,
@@ -236,6 +243,17 @@ class OddsClient:
         )
         response.raise_for_status()
         return parse_snapshot(response.json(), odds_format=fmt)
+
+    def _get_with_retries(self, path: str, *, params: dict[str, str]) -> httpx.Response:
+        """Retry read and connect timeouts twice, with a short exponential pause."""
+        for attempt in range(_TIMEOUT_RETRIES + 1):
+            try:
+                return self._client.get(path, params=params)
+            except _RETRYABLE_TIMEOUTS:
+                if attempt >= _TIMEOUT_RETRIES:
+                    raise
+                time.sleep(_TIMEOUT_BACKOFF_SECONDS * (2**attempt))
+        raise RuntimeError("odds retry loop exited without a response")
 
 
 def _require_american(american: int) -> None:

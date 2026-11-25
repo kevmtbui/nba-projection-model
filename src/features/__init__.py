@@ -5,7 +5,7 @@ from src.features.assemble import build_matchup_vectors
 from src.features.config import assign_generic_guards
 from src.features.context import matchup_context
 from src.features.factors import team_factor_features
-from src.features.io import ridge_season_window, scan_history, scan_slate
+from src.features.io import latest_available_season, ridge_season_window, scan_history, scan_slate
 from src.features.officials import crew_features
 from src.features.pace import (
     ewma_pace,
@@ -35,6 +35,7 @@ __all__ = [
     "ewma_pace",
     "expected_game_pace",
     "home_arena",
+    "latest_available_season",
     "lookup_arena",
     "matchup_context",
     "parse_clock_seconds",

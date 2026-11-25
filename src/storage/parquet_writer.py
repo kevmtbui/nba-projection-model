@@ -48,7 +48,7 @@ class ParquetLake:
             return []
 
         rows = [model.model_dump() for model in models]
-        frame = pl.DataFrame(rows)
+        frame = _align_file_schema(entity, pl.DataFrame(rows))
         written: list[Path] = []
         for (season, game_date), group in frame.group_by(["season", "game_date"]):
             date_str = str(game_date)
@@ -59,3 +59,18 @@ class ParquetLake:
 
     def glob(self, entity: str) -> Iterable[Path]:
         yield from sorted((self.root / entity).rglob("*.parquet"))
+
+
+def _align_file_schema(entity: str, frame: pl.DataFrame) -> pl.DataFrame:
+    """Write canonical dtypes so an all-null arena is String, not Null."""
+    from src.features.io import _FILE_SCHEMA
+
+    schema = _FILE_SCHEMA[entity]
+    casts = [
+        pl.col(name).cast(dtype, strict=False)
+        for name, dtype in schema.items()
+        if name in frame.columns and frame.schema[name] != dtype
+    ]
+    if not casts:
+        return frame
+    return frame.with_columns(casts)

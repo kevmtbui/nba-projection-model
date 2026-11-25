@@ -360,6 +360,51 @@ def test_client_requests_featured_and_event_odds() -> None:
     assert event_pairs[0].overround == pytest.approx(1 / 21)
 
 
+def test_default_timeout_is_thirty_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ODDS_API_KEY", "env-key")
+    client = OddsClient()
+    try:
+        assert client._client.timeout.read == 30.0
+        assert client._client.timeout.connect == 30.0
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("timeout_type", [httpx.ReadTimeout, httpx.ConnectTimeout])
+def test_timeout_is_retried_twice(monkeypatch: pytest.MonkeyPatch, timeout_type: type[httpx.TimeoutException]) -> None:
+    monkeypatch.setattr("src.markets.odds.time.sleep", lambda _seconds: None)
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise timeout_type("slow odds", request=request)
+        return httpx.Response(200, json=[_h2h_event(-110, -110)])
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url=ODDS_API_BASE_URL, transport=transport) as http:
+        client = OddsClient("test-key", client=http)
+        snapshot = client.fetch_snapshot()
+    assert attempts["n"] == 3
+    assert snapshot.events[0].home_team == "Boston Celtics"
+
+
+def test_read_timeout_raises_after_two_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.markets.odds.time.sleep", lambda _seconds: None)
+    attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        raise httpx.ReadTimeout("still slow", request=request)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url=ODDS_API_BASE_URL, transport=transport) as http:
+        client = OddsClient("test-key", client=http)
+        with pytest.raises(httpx.ReadTimeout):
+            client.fetch_snapshot()
+    assert attempts["n"] == 3
+
+
 def test_client_decimal_format_and_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.params["oddsFormat"] == "decimal":

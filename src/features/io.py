@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import date
 
 import polars as pl
@@ -17,22 +18,22 @@ from src.storage import ParquetLake
 
 _HIVE_SCHEMA = {"season": pl.String, "game_date": pl.Date}
 
-_ENTITY_SCHEMA: dict[str, dict[str, pl.DataType]] = {
-    "games": {
-        "game_id": pl.String,
-        "season_type": pl.String,
-        "home_team_id": pl.Int64,
-        "away_team_id": pl.Int64,
-        "home_team_tricode": pl.String,
-        "away_team_tricode": pl.String,
-        "home_score": pl.Int64,
-        "away_score": pl.Int64,
-        "status": pl.String,
-        "arena": pl.String,
-        "ingested_at": pl.Datetime(time_unit="us"),
-        **_HIVE_SCHEMA,
-    },
-    "possessions": {
+# File columns only. Hive keys are restored by ``hive_schema`` and must not be
+# declared here, or a partition that lacks them is treated as a second copy.
+GAMES_SCHEMA: dict[str, pl.DataType] = {
+    "game_id": pl.String,
+    "season_type": pl.String,
+    "home_team_id": pl.Int64,
+    "away_team_id": pl.Int64,
+    "home_team_tricode": pl.String,
+    "away_team_tricode": pl.String,
+    "home_score": pl.Int64,
+    "away_score": pl.Int64,
+    "status": pl.String,
+    "arena": pl.String,
+    "ingested_at": pl.Datetime(time_unit="us"),
+}
+POSSESSIONS_SCHEMA: dict[str, pl.DataType] = {
         "game_id": pl.String,
         "possession_number": pl.Int64,
         "period": pl.Int64,
@@ -54,9 +55,8 @@ _ENTITY_SCHEMA: dict[str, dict[str, pl.DataType]] = {
         "is_garbage_time": pl.Boolean,
         "is_low_leverage": pl.Boolean,
         "win_prob_offense": pl.Float64,
-        **_HIVE_SCHEMA,
-    },
-    "boxscores": {
+}
+BOXSCORES_SCHEMA: dict[str, pl.DataType] = {
         "game_id": pl.String,
         "team_id": pl.Int64,
         "player_id": pl.Int64,
@@ -79,9 +79,8 @@ _ENTITY_SCHEMA: dict[str, dict[str, pl.DataType]] = {
         "fta": pl.Int64,
         "ftm": pl.Int64,
         "plus_minus": pl.Int64,
-        **_HIVE_SCHEMA,
-    },
-    "tracking": {
+}
+TRACKING_SCHEMA: dict[str, pl.DataType] = {
         "game_id": pl.String,
         "event_id": pl.Int64,
         "period": pl.Int64,
@@ -94,8 +93,19 @@ _ENTITY_SCHEMA: dict[str, dict[str, pl.DataType]] = {
         "action_type": pl.String,
         "shot_type": pl.String,
         "is_make": pl.Boolean,
-        **_HIVE_SCHEMA,
-    },
+}
+
+_ENTITY_SCHEMA: dict[str, dict[str, pl.DataType]] = {
+    "games": {**GAMES_SCHEMA, **_HIVE_SCHEMA},
+    "possessions": {**POSSESSIONS_SCHEMA, **_HIVE_SCHEMA},
+    "boxscores": {**BOXSCORES_SCHEMA, **_HIVE_SCHEMA},
+    "tracking": {**TRACKING_SCHEMA, **_HIVE_SCHEMA},
+}
+_FILE_SCHEMA: dict[str, dict[str, pl.DataType]] = {
+    "games": GAMES_SCHEMA,
+    "possessions": POSSESSIONS_SCHEMA,
+    "boxscores": BOXSCORES_SCHEMA,
+    "tracking": TRACKING_SCHEMA,
 }
 
 
@@ -113,8 +123,11 @@ def scan_entity(lake: ParquetLake, entity: str) -> pl.LazyFrame:
     paths = [str(path) for path in lake.glob(entity)]
     if not paths:
         return pl.LazyFrame(schema=_ENTITY_SCHEMA[entity])
+    # ``schema`` forces Null partitions (an all-null arena) onto the canonical
+    # dtype before they are unified with a String or Int64 partition.
     return pl.scan_parquet(
         paths,
+        schema=_FILE_SCHEMA[entity],
         hive_partitioning=True,
         hive_schema=_HIVE_SCHEMA,
         missing_columns="insert",
@@ -187,6 +200,33 @@ def _eligible_games(games: pl.LazyFrame) -> pl.LazyFrame:
         pl.col("season_type").is_in(list(FEATURE_SEASON_TYPES))
         | pl.col("season_type").is_null()
     )
+
+
+def latest_available_season(seasons: Iterable[object], requested: str) -> str:
+    """Season label to read when ``requested`` has no pre-tip rows.
+
+    The requested season wins as soon as it appears. Otherwise the latest
+    earlier season in ``seasons`` is used, so a 2026-27 slate can take
+    2025-26 (or 2024-25, or 2023-24) priors.
+    """
+    labels = sorted(
+        {
+            str(season).strip()
+            for season in seasons
+            if season is not None and str(season).strip()
+        },
+        key=_season_start_year,
+    )
+    if not labels or requested in labels:
+        return requested
+    earlier = [
+        label
+        for label in labels
+        if _season_start_year(label) < _season_start_year(requested)
+    ]
+    if earlier:
+        return earlier[-1]
+    return labels[-1]
 
 
 def _season_start_year(season: str) -> int:

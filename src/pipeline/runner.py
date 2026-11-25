@@ -16,6 +16,9 @@ import polars as pl
 
 from src.config import PROJECT_ROOT
 from src.features import build_matchup_vectors
+from src.features.io import scan_history, scan_slate
+from src.features.rosters import load_rosters
+from src.features.schedule import fetch_live_games
 from src.features.schema import MatchupSlate
 from src.ingestion.injuries import ingest_injuries
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
@@ -75,11 +78,12 @@ def run_slate(
         injuries=injuries,
         no_injuries=no_injuries,
     )
-    matchup = _matchup(target_date, store, slate, injuries=injury_source)
+    matchup, roster = _matchup(target_date, store, slate, injuries=injury_source)
     simulations = simulate_slate(
         matchup,
         lake=store,
         injuries=injury_source,
+        roster=roster,
         n_sims=n_sims,
         seed=seed,
     )
@@ -106,12 +110,52 @@ def _matchup(
     lake: ParquetLake,
     slate: MatchupSlate | None,
     injuries: _InjurySource,
-) -> MatchupSlate:
-    if slate is None:
-        return build_matchup_vectors(target_date, lake=lake, injuries=injuries)
-    if slate.target_date != target_date:
-        raise ValueError("slate date must equal target_date")
-    return slate
+) -> tuple[MatchupSlate, pl.DataFrame | None]:
+    """Build the slate. A date missing from the lake is filled from the live schedule.
+
+    Upcoming 2026-27 games are not in ``store.games`` until they are played.
+    Those dates are loaded from ScoreboardV2, then the season schedule, then
+    the Odds API, written onto the games partition, and paired with the latest
+    season of team priors plus the active roster.
+    """
+    if slate is not None:
+        if slate.target_date != target_date:
+            raise ValueError("slate date must equal target_date")
+        return slate, None
+    if _slate_is_empty(lake, target_date):
+        games = fetch_live_games(target_date)
+        if games:
+            lake.write_games(games)
+    built = build_matchup_vectors(target_date, lake=lake, injuries=injuries)
+    return built, _roster_for(built, lake)
+
+
+def _slate_is_empty(lake: ParquetLake, target_date: date) -> bool:
+    return scan_slate(lake, target_date).select("game_id").limit(1).collect().is_empty()
+
+
+def _roster_for(slate: MatchupSlate, lake: ParquetLake) -> pl.DataFrame | None:
+    """Active roster when the slate season has no pre-tip box scores."""
+    if not slate.games:
+        return None
+    seasons = {matchup.season for matchup in slate.games.values()}
+    present = {
+        str(season)
+        for season in scan_history(lake, "boxscores", slate.target_date)
+        .select("season")
+        .drop_nulls()
+        .unique()
+        .collect()
+        .get_column("season")
+        .to_list()
+    }
+    if seasons <= present:
+        return None
+    team_ids: list[int] = []
+    for matchup in slate.games.values():
+        team_ids.extend((matchup.home_team_id, matchup.away_team_id))
+    season = max(seasons, key=lambda label: int(label[:4]))
+    return load_rosters(team_ids, season)
 
 
 def _injury_source(

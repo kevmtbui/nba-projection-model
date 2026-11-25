@@ -37,7 +37,7 @@ LINE_ATOL = 1e-6
 ODDS_API_BASE_URL = "https://api.the-odds-api.com/v4"
 ODDS_API_SPORT = "basketball_nba"
 ODDS_API_REGIONS = "us"
-ODDS_API_TIMEOUT = 10.0
+ODDS_API_TIMEOUT = 30.0
 ODDS_API_KEY_ENV = "ODDS_API_KEY"
 
 FEATURED_MARKETS = ("h2h", "spreads", "totals")

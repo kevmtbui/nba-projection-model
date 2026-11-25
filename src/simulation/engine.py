@@ -106,13 +106,14 @@ def simulate_matchup(
     lake: ParquetLake,
     target_date: date,
     injuries: _Reference = None,
+    roster: pl.DataFrame | None = None,
     n_sims: int = N_SIMS,
     seed: int = 0,
     baseline: LeagueBaseline | None = None,
 ) -> GameSimulation:
     """Prepare one matchup from the lake, then draw and summarize it."""
     prior = baseline if baseline is not None else league_baseline(lake, target_date)
-    players = load_player_table(lake, matchup, target_date, injuries)
+    players = load_player_table(lake, matchup, target_date, injuries, roster=roster)
     params = prepare_game(matchup, players, prior)
     return summarize(run_game(params, n_sims=n_sims, seed=seed))
 
@@ -122,10 +123,15 @@ def simulate_slate(
     *,
     lake: ParquetLake,
     injuries: _Reference = None,
+    roster: pl.DataFrame | None = None,
     n_sims: int = N_SIMS,
     seed: int = 0,
 ) -> SlateSimulation:
-    """Simulate each slate game with seed ``seed + int(game_id)``."""
+    """Simulate each slate game with seed ``seed + int(game_id)``.
+
+    ``roster`` is the active list for a season the lake has not played. Player
+    rates still come from the latest season that has box scores.
+    """
     prior = league_baseline(lake, slate.target_date)
     games = {
         matchup.game_id: simulate_matchup(
@@ -133,6 +139,7 @@ def simulate_slate(
             lake=lake,
             target_date=slate.target_date,
             injuries=injuries,
+            roster=roster,
             n_sims=n_sims,
             seed=seed + int(matchup.game_id),
             baseline=prior,

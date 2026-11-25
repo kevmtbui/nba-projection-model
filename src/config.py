@@ -33,5 +33,5 @@ def ensure_data_dirs() -> None:
         path.mkdir(parents=True, exist_ok=True)
     for sub in ("games", "possessions", "boxscores", "tracking"):
         (PARQUET_DIR / sub).mkdir(parents=True, exist_ok=True)
-    for sub in ("game_details", "overrides", "pbp", "schedule"):
+    for sub in ("game_details", "overrides", "pbp", "schedule", "rosters"):
         (RAW_CACHE_DIR / sub).mkdir(parents=True, exist_ok=True)

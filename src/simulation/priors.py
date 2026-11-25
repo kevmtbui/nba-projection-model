@@ -18,7 +18,7 @@ from src.features.config import (
     ROTATION_MINUTES,
     USAGE_REDIST_GAMMA,
 )
-from src.features.io import competitive_mask, scan_history
+from src.features.io import competitive_mask, latest_available_season, scan_history
 from src.features.prep import team_game_spine
 from src.features.schema import MatchupVector
 from src.simulation.config import (
@@ -165,8 +165,14 @@ def load_player_table(
     matchup: MatchupVector,
     target_date: date,
     injuries: _Reference = None,
+    roster: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """Season-to-date rotation for the two teams on ``matchup``."""
+    """Season-to-date rotation for the two teams on ``matchup``.
+
+    When ``matchup.season`` has no pre-tip box scores, rates come from the
+    latest season in the lake. ``roster`` restricts that rotation to the
+    active list and fills rookies with league-average per-minute rates.
+    """
     boxscores = scan_history(lake, "boxscores", target_date).collect()
     return build_player_priors(
         boxscores,
@@ -174,6 +180,7 @@ def load_player_table(
         target_date=target_date,
         team_ids=(matchup.home_team_id, matchup.away_team_id),
         injuries=injuries,
+        roster=roster,
     )
 
 
@@ -184,19 +191,43 @@ def build_player_priors(
     target_date: date,
     team_ids: tuple[int, ...] | list[int],
     injuries: _Reference = None,
+    roster: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Top 10 by minutes per team, after dropping players listed Out.
 
     Usage is Oliver volume over the team total, then renormalized onto the
     kept rotation. Omitted shares move to teammates at or above 15 MPG with
     weights ``usage ** 1.3``.
+
+    A season with no pre-tip rows uses the latest season those teams do have.
+    ``roster`` keeps only active players, reattaches a traded player's most
+    recent rates under the new team, and gives a player with no rows the
+    league-average bench line.
     """
+    teams = tuple(int(team_id) for team_id in team_ids)
+    source = _resolve_team_season(boxscores, season, target_date, teams)
     totals = _player_totals(
         boxscores,
-        season=season,
+        season=source,
         target_date=target_date,
-        team_ids=team_ids,
+        team_ids=teams,
     )
+    totals = _fill_missing_teams(
+        boxscores,
+        totals,
+        requested=season,
+        target_date=target_date,
+        team_ids=teams,
+    )
+    if roster is not None:
+        totals = _apply_roster(
+            boxscores,
+            totals,
+            roster,
+            target_date=target_date,
+            team_ids=teams,
+            preferred_season=source,
+        )
     if totals.is_empty():
         return empty_players()
     return cap_rotation(_mark_outs(totals, _out_players(_read_reference(injuries), target_date)))
@@ -314,6 +345,238 @@ def _player_totals(
         .select(*PLAYER_COLUMNS)
         .collect()
     )
+
+
+def _resolve_team_season(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    season: str,
+    target_date: date,
+    team_ids: tuple[int, ...],
+) -> str:
+    """Requested season when any slate team has rows; otherwise the latest one."""
+    return latest_available_season(
+        _seasons_present(boxscores, target_date, team_ids),
+        season,
+    )
+
+
+def _fill_missing_teams(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    totals: pl.DataFrame,
+    *,
+    requested: str,
+    target_date: date,
+    team_ids: tuple[int, ...],
+) -> pl.DataFrame:
+    """Teams with no rows in ``totals`` take their own latest season."""
+    present = set() if totals.is_empty() else set(totals.get_column("team_id").to_list())
+    missing = [team_id for team_id in team_ids if team_id not in present]
+    if not missing:
+        return totals
+    source = _resolve_team_season(boxscores, requested, target_date, tuple(missing))
+    if source == requested and totals.is_empty():
+        return totals
+    extra = _player_totals(
+        boxscores,
+        season=source,
+        target_date=target_date,
+        team_ids=missing,
+    )
+    return _concat_players(totals, extra)
+
+
+def _apply_roster(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    totals: pl.DataFrame,
+    roster: pl.DataFrame,
+    *,
+    target_date: date,
+    team_ids: tuple[int, ...],
+    preferred_season: str,
+) -> pl.DataFrame:
+    """Keep the active list. Trades keep their last rates; rookies get the mean."""
+    active = _roster_frame(roster, team_ids)
+    if active.is_empty():
+        return totals
+    allowed = active.select("team_id", "player_id")
+    kept = (
+        empty_players()
+        if totals.is_empty()
+        else totals.join(allowed, on=["team_id", "player_id"], how="semi")
+    )
+    have = set()
+    if not kept.is_empty():
+        have = {
+            (int(team), int(player))
+            for team, player in kept.select("team_id", "player_id").iter_rows()
+        }
+    extras: list[dict[str, object]] = []
+    for row in active.iter_rows(named=True):
+        key = (int(row["team_id"]), int(row["player_id"]))
+        if key in have:
+            continue
+        prior = _player_on_new_team(
+            boxscores,
+            team_id=key[0],
+            player_id=key[1],
+            player_name=str(row.get("player_name") or key[1]),
+            target_date=target_date,
+            preferred_season=preferred_season,
+        )
+        extras.append(prior or _league_average_row(key[0], key[1], str(row.get("player_name") or key[1])))
+    return _concat_players(kept, pl.DataFrame(extras, schema=_PLAYER_SCHEMA) if extras else empty_players())
+
+
+def _player_on_new_team(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    *,
+    team_id: int,
+    player_id: int,
+    player_name: str,
+    target_date: date,
+    preferred_season: str,
+) -> dict[str, object] | None:
+    """Most recent rates for ``player_id``, stamped with the current team."""
+    seasons = _seasons_present(boxscores, target_date, None, player_id=player_id)
+    if not seasons:
+        return None
+    source = preferred_season if preferred_season in seasons else latest_available_season(seasons, preferred_season)
+    if source not in seasons:
+        source = sorted(seasons)[-1]
+    old_teams = _teams_for_player(boxscores, target_date, player_id, source)
+    if not old_teams:
+        return None
+    totals = _player_totals(
+        boxscores,
+        season=source,
+        target_date=target_date,
+        team_ids=old_teams,
+    )
+    matched = totals.filter(pl.col("player_id") == player_id)
+    if matched.is_empty():
+        return None
+    # The team with more minutes wins when a player was dealt mid-season.
+    best = matched.sort("minutes", descending=True).row(0, named=True)
+    best["team_id"] = team_id
+    best["player_name"] = player_name or best["player_name"]
+    return best
+
+
+def _league_average_row(team_id: int, player_id: int, player_name: str) -> dict[str, object]:
+    """Bench line used when a roster player has no pre-tip box score."""
+    return {
+        "team_id": team_id,
+        "player_id": player_id,
+        "player_name": player_name or str(player_id),
+        "games": 1,
+        "minutes": 12.0,
+        "mpg": 12.0,
+        "usage": 0.08,
+        "pts_per_min": round(LEAGUE_PPP * LEAGUE_PACE / 48.0 / 5.0, 4),
+        "reb_per_min": 0.15,
+        "ast_per_min": 0.08,
+        "fg3m_per_min": 0.04,
+        "fouls_per_min": round(LEAGUE_FOUL_RATE * (LEAGUE_PACE / 48.0) / 5.0, 4),
+        "starter_share": 0.0,
+        "is_starter": False,
+    }
+
+
+def _seasons_present(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    target_date: date,
+    team_ids: tuple[int, ...] | list[int] | None,
+    *,
+    player_id: int | None = None,
+) -> list[str]:
+    frame = _as_lazy(boxscores)
+    names = frame.collect_schema().names()
+    if "season" not in names or "game_date" not in names:
+        return []
+    history = frame.with_columns(
+        pl.col("season").cast(pl.String),
+        pl.col("game_date").cast(pl.Date),
+    ).filter(pl.col("game_date").is_not_null() & (pl.col("game_date") < target_date))
+    if team_ids is not None and "team_id" in names:
+        history = history.with_columns(pl.col("team_id").cast(pl.Int64)).filter(
+            pl.col("team_id").is_in(list(team_ids))
+        )
+    if player_id is not None and "player_id" in names:
+        history = history.with_columns(pl.col("player_id").cast(pl.Int64)).filter(
+            pl.col("player_id") == player_id
+        )
+    if "minutes" in names:
+        history = history.filter(
+            pl.col("minutes").cast(pl.Float64, strict=False).fill_null(0.0) > 0
+        )
+    if "season_type" in names:
+        history = history.filter(
+            pl.col("season_type").is_in(list(FEATURE_SEASON_TYPES))
+            | pl.col("season_type").is_null()
+        )
+    if history.limit(1).collect().is_empty():
+        return []
+    return [str(season) for season in history.select("season").unique().collect().get_column("season").to_list()]
+
+
+def _teams_for_player(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    target_date: date,
+    player_id: int,
+    season: str,
+) -> list[int]:
+    frame = _as_lazy(boxscores)
+    names = frame.collect_schema().names()
+    if "team_id" not in names:
+        return []
+    teams = (
+        frame.with_columns(
+            pl.col("season").cast(pl.String),
+            pl.col("game_date").cast(pl.Date),
+            pl.col("team_id").cast(pl.Int64),
+            pl.col("player_id").cast(pl.Int64),
+        )
+        .filter(
+            (pl.col("player_id") == player_id)
+            & (pl.col("season") == season)
+            & pl.col("game_date").is_not_null()
+            & (pl.col("game_date") < target_date)
+        )
+        .select("team_id")
+        .unique()
+        .collect()
+    )
+    return [int(team) for team in teams.get_column("team_id").to_list()]
+
+
+def _roster_frame(roster: pl.DataFrame, team_ids: tuple[int, ...]) -> pl.DataFrame:
+    frame = roster.lazy() if isinstance(roster, pl.DataFrame) else roster
+    names = frame.collect_schema().names()
+    _require(names, ("team_id", "player_id"))
+    if "player_name" not in names:
+        frame = frame.with_columns(pl.col("player_id").cast(pl.String).alias("player_name"))
+    active = (
+        frame.with_columns(
+            pl.col("team_id").cast(pl.Int64),
+            pl.col("player_id").cast(pl.Int64),
+            pl.col("player_name").cast(pl.String),
+        )
+        .filter(pl.col("team_id").is_in(list(team_ids)) & (pl.col("player_id") > 0))
+        .select("team_id", "player_id", "player_name")
+        .unique(subset=["team_id", "player_id"], maintain_order=True)
+        .collect()
+    )
+    return active
+
+
+def _concat_players(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame:
+    frames = [frame for frame in (left, right) if not frame.is_empty()]
+    if not frames:
+        return empty_players()
+    aligned = [frame.select(list(PLAYER_COLUMNS)).cast(_PLAYER_SCHEMA, strict=False) for frame in frames]
+    if len(aligned) == 1:
+        return aligned[0]
+    return pl.concat(aligned, how="vertical")
 
 
 def _allocate_team(rows: list[dict[str, object]], limit: int) -> list[dict[str, object]]:
