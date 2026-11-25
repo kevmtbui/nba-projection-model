@@ -2,12 +2,13 @@
 
 ## Overview
 
-- **Lakehouse.** Ingestion pulls a regular-season schedule, possessions, and player box scores from nba_api / pbpstats into hive-partitioned Parquet, with a DuckDB catalog on top.
-- **Features.** `build_matchup_vectors` turns that history into one 90-length vector per slate game.
-- **Simulation.** `simulate_slate` draws those games and returns empirical margin, total, and player distributions.
-- **Pricing.** `filter_edges` keeps the Ontario offers whose EV clears the sharp consensus.
-- **Sizing.** `size_book` turns that `EdgeBook` into a bankroll-capped slip.
-- **Ledger & Alerts.** `run_slate` chains features, simulation, pricing, and sizing. The ledger records the slip, the closing sharp price, and the settled pnl. `--discord` posts the private tracking card and, when configured, the public picks card.
+- **Lakehouse.** DuckDB catalogs a hive-partitioned Parquet lake: `games`, `boxscores`, `possessions`, and `tracking`. `season` and `game_date` are partition keys and are not stored inside the files. Played games come from nba_api `LeagueGameFinder`. Unplayed games come from `ScheduleLeagueV2`. Seasons from 2025-26 on load possessions and player box scores from nba_api V3 (`PlayByPlayV3`, `BoxScoreTraditionalV3`). Earlier seasons use pbpstats (`data_nba`, then `stats_nba`) and fall back to those V3 endpoints on a timeout or a missing payload. Tracking has a schema and a writer; the client does not fetch it.
+- **Live slate.** A `run` date that is missing from the lake is filled from `ScoreboardV2`, then `ScheduleLeagueV2`, then The Odds API, and written onto the games partition. A season with no pre-tip box scores loads `CommonTeamRoster` and caches each team under `data/raw_cache/rosters/`. Priors then use the latest earlier season already in the lake, which is how a 2026-27 slate prices off 2025-26 (or older) history.
+- **Features.** `build_matchup_vectors` turns that history into one 90-length vector per slate game. History is strictly before tip.
+- **Simulation.** `simulate_slate` is a Monte Carlo engine (`N_SIMS = 10_000` by default). It returns empirical margin, total, team-total, and player distributions.
+- **Pricing.** The Odds API (`ODDS_API_KEY`) supplies the board. `filter_edges` keeps Ontario retail offers whose EV clears the sharp consensus.
+- **Sizing.** `size_book` turns that `EdgeBook` into a bankroll-capped quarter-Kelly slip.
+- **Ledger, grading, and Discord.** `run_slate` chains the live slate, features, simulation, pricing, and sizing. The ledger records the slip, the closing sharp price, and the settled pnl. `grade` settles tickets against final scores in the lake. `--show-players` prints the simulated box score, `--charts` writes one PNG per game, and `--discord` posts the private tracking card and, when configured, the public picks card.
 
 ## Quickstart & Setup
 
@@ -55,31 +56,39 @@ Local storage is created on first use under `data/` (gitignored). Paths are `src
 
 ### Ingestion
 
-`nba-ingest` writes historical games, possessions, and player box scores into the lake. `backfill` calls nba_api / pbpstats. `seed-synthetic` does not.
+`nba-ingest` (and `python -m src.ingestion.cli`) writes games, possessions, and player box scores into the lake. `backfill` calls nba_api and, for older seasons, pbpstats. `seed-synthetic` does not.
 
 ```bash
 nba-ingest init-db
 nba-ingest seed-synthetic          # offline: 3 seasons, 1230 games x 200 possessions
 nba-ingest backfill --seasons 2023-24 --max-games 1
 nba-ingest backfill --seasons 2022-23,2023-24,2024-25
+nba-ingest backfill --seasons 2026-27
 nba-ingest verify-latency          # 30-team possessions / ORtg / TOV%, median < 50ms
 ```
 
-- `backfill` loads Regular Season games only. Default rate limit is 1.5 requests/second, concurrency 2.
+- `backfill` loads Regular Season games. The default season list is `2022-23,2023-24,2024-25`. `--max-games` caps each season. `--concurrency` defaults to 2. The shared limiter defaults to 1.5 requests/second, with up to 5 retries.
+- Played rows come from `LeagueGameFinder` and are stored as `Final`. `ScheduleLeagueV2` appends games that finder did not return. A row whose status is set and does not contain `final` is written to `games` and is not fetched again for possessions or box scores.
+- Possessions and box scores for a season starting in 2025 or later, including regular-season ids `00225…` and `00226…`, go straight to `PlayByPlayV3` and `BoxScoreTraditionalV3`. Older games try pbpstats `data_nba`, then `stats_nba`. A read timeout or a missing `pstsg` result set uses the same V3 endpoints. `PlayByPlayV3` actions are grouped into possessions that end on a made field goal, a defensive rebound, a turnover, or the last free throw of a trip.
 - Possessions are tagged garbage time when the period is 4 or later and the margin is over 20. Win probability outside 5-95% (and any garbage-time possession) is low leverage. Both flags are dropped from the team-metrics query and from feature rates.
 - `init-db` creates views over `games`, `boxscores`, and `tracking`. Possessions are copied into a native DuckDB table so the team-metrics aggregation stays under the 50ms check.
-- Tracking has a schema and a writer; the client does not fetch it.
+- Each batch is built with the canonical Polars schema (`_ENTITY_SCHEMA`), so a nullable column that is null in the opening rows stays `String`, `Int64`, or `Datetime` when a later row has a value. Hive keys are dropped before the file is written. Scans pass the matching file schema, so an all-null partition still unions with a populated one.
+- Tracking has a schema and a writer; the client does not fetch it. Raw responses are cached under `data/raw_cache/{game_details,overrides,pbp,schedule,rosters}/`.
 
 ### Daily paper-trading loop
 
-Live `run` needs `ODDS_API_KEY` and a lake with history before that date. It downloads the latest official NBA injury report PDF from `ak-static.cms.nba.com`, parses it with `pdfplumber` (`src/ingestion/injuries.py`), and writes `data/injuries/date=YYYY-MM-DD/injuries.parquet`. Players with `status == "out"` have their usage redistributed before `build_matchup_vectors` and `simulate_slate`. `--discord` on `run`, `grade`, and `report` posts the private tracking summary to `DISCORD_WEBHOOK_URL` (or the bot route). That card keeps the bankroll, dollar stake, expected profit, EV, and edge. `--charts` together with `--discord` attaches those PNGs on that same tracking post. `grade --discord` and `report --discord` post dollar pnl there and nowhere else. `--offline` from this CLI does not open a Discord socket.
+Live `run` needs `ODDS_API_KEY` and a lake with history before that date. It downloads the latest official NBA injury report PDF from `ak-static.cms.nba.com`, parses it with `pdfplumber` (`src/ingestion/injuries.py`), and writes `data/injuries/date=YYYY-MM-DD/injuries.parquet`. Players with `status == "out"` have their usage redistributed before `build_matchup_vectors` and `simulate_slate`.
+
+If that date has no games in the lake, `run_slate` loads the slate before building vectors. The chain is `ScoreboardV2`, then `ScheduleLeagueV2` for that date's regular season, then Odds API events whose Eastern tip date matches. The first source that returns any games wins, and those rows are written with `write_games`. Odds-only games use a stable 12-digit placeholder id because the odds payload has no NBA game id. When the slate season has no box scores before tip, `load_rosters` calls `CommonTeamRoster` for each team and caches `data/raw_cache/rosters/<team_id>_<season>.parquet`. A timeout or an empty roster tries the previous season, then skips that team. `latest_available_season` points team and player priors at the newest earlier season in the lake, so a 2026-27 date can use 2025-26 history. Once the current season has a pre-tip box score, the live roster fetch is skipped.
+
+`--discord` on `run`, `grade`, and `report` posts the private tracking summary to `DISCORD_WEBHOOK_URL` (or the bot route). That card keeps the bankroll, dollar stake, expected profit, EV, and edge, plus one embed per simulated game. `--charts` together with `--discord` attaches those PNGs on that same tracking post. `grade --discord` and `report --discord` post dollar pnl there and nowhere else. `--offline` from this CLI does not open a Discord socket.
 
 `--show-players` prints a box score under the slip for every simulated game. `--charts` writes one dark-mode PNG per game. Both can run with `--record` and `--discord`.
 
 ```bash
-export ODDS_API_KEY=...
-export DISCORD_WEBHOOK_URL=...
-export DISCORD_PICKS_WEBHOOK_URL=...
+export ODDS_API_KEY=your_odds_api_key
+export DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_tracking_webhook
+export DISCORD_PICKS_WEBHOOK_URL=https://discord.com/api/webhooks/your_picks_webhook
 python -m src.pipeline.cli run --date YYYY-MM-DD --bankroll 10000 --record --discord --show-players --charts
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --record
 python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --discord --charts --record
@@ -103,6 +112,34 @@ python -m src.pipeline.cli grade --date 2024-11-20
 python -m src.pipeline.cli report
 python -m src.pipeline.cli report --date 2024-11-20
 ```
+
+### Daily automation
+
+`scripts/afternoon_run.sh` and `scripts/morning_grade.sh` `cd` to `$HOME/VSCODE/nba-projection-model` and activate `.venv`. Export the keys in the shell. Do not commit live values.
+
+```bash
+export ODDS_API_KEY=your_odds_api_key
+export DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_tracking_webhook
+export DISCORD_PICKS_WEBHOOK_URL=https://discord.com/api/webhooks/your_picks_webhook
+
+# Afternoon: price today's slate, record it, and post tracking plus picks.
+python -m src.pipeline.cli run --date "$(date +%Y-%m-%d)" \
+  --bankroll 10000 --record --discord --show-players --charts
+
+# Morning, after the lake can see yesterday's finals (macOS date):
+python -m src.ingestion.cli backfill --seasons 2026-27
+python -m src.pipeline.cli grade --date "$(date -v-1d +%Y-%m-%d)" --discord
+```
+
+`afternoon_run.sh` exports the odds key, the tracking webhook, and the picks webhook, then runs today's `run` at a `$10,000` bankroll with `--record --discord --show-players --charts`. `morning_grade.sh` exports the odds key and the tracking webhook, backfills `2026-27`, then grades yesterday with `--discord`. Yesterday uses BSD `date -v-1d`.
+
+Closing prices are stamped with a local snapshot:
+
+```bash
+python -m src.pipeline.cli close --date YYYY-MM-DD --snapshot /path/to/close.json
+```
+
+`scripts/pretip_close.sh` is the local pre-tip helper. It still imports `src.ingestion.odds_client`, which is not a module in this tree. The client that fetches a board is `src.markets.odds.OddsClient.fetch_snapshot`.
 
 | Flag | Command | Effect |
 | --- | --- | --- |
@@ -216,7 +253,7 @@ Caps must nest: `min_bet_pct <= max_bet_pct <= max_game_pct <= max_slate_pct <= 
 | `max_slate_pct` | `0.10` | Slate cap. |
 | `anchor` | `model` | `model`, `sharp`, or `min`. |
 | `unit` | `None` | Dollar size. When set, rounds half away from zero and peels back onto the caps. |
-| `FAMILY_RHO` | side/side 0.90, total/total 0.90, player/player 0.25 | Absolute correlation by market family. Same-game only. |
+| `FAMILY_RHO` | side/side 0.90, total/total 0.90, player/player 0.25, plus the other same-game pairs in `src/sizing/config.py` | Absolute correlation by market family. Same-game only. |
 | `PLAYER_SAME_RHO` | `0.70` | Same player. |
 | `PLAYER_CROSS_TEAM_RHO` | `0.05` | Players on opposite teams. |
 
@@ -254,10 +291,12 @@ slip = size_book(
 data/nba.duckdb
 data/parquet/{games,possessions,boxscores,tracking}/season=*/game_date=*/*.parquet
 data/injuries/date=YYYY-MM-DD/injuries.parquet
-data/raw_cache/{game_details,overrides,pbp,schedule}/
+data/raw_cache/{game_details,overrides,pbp,schedule,rosters}/
 data/ledger/date=*/bets.parquet
 data/reports/date=YYYY-MM-DD/<game_id>_projections.png
 ```
+
+- `data/raw_cache/rosters/<team_id>_<season>.parquet` is the `CommonTeamRoster` cache (`team_id`, `player_id`, `player_name`, `position`, `season`, plus `cached_at`).
 
 - `data/parquet/` is the hive lake. `season` and `game_date` are partition keys and are not stored inside the Parquet files.
 - `data/injuries/` is one `injuries.parquet` per slate date (`team_id`, `player_id`, `game_date`, `status`). `status == "out"` redistributes usage.
@@ -272,7 +311,7 @@ src/
   ingestion/        cli, clients, etl, garbage_time, injuries, rate_limit, seed_synthetic
   storage/          parquet_writer, duckdb_store
   features/         io, prep, pace, factors, spatial, adjust, context,
-                    officials, roster, reference, assemble, schema, config
+                    officials, roster, rosters, schedule, reference, assemble, schema, config
   simulation/       config, schema, priors, parameters, scoring, players,
                     distributions, engine
   markets/          config, schema, odds, devig, ev
@@ -281,8 +320,10 @@ src/
 tests/
   test_schemas.py
   test_ingestion_core.py
+  test_ingestion_fallbacks.py
   test_ingestion_injuries.py
   test_etl.py
+  test_lake_schema.py
   test_storage.py
   test_phase1_acceptance.py
   test_features_leakage.py
@@ -308,6 +349,7 @@ tests/
   test_sizing_acceptance.py
   test_pipeline_acceptance.py
   test_pipeline_discord.py
+  test_pipeline_live_slate.py
   test_pipeline_projections.py
 ```
 
@@ -356,3 +398,6 @@ Context is rest (capped at 7 days), back-to-back, three-in-four, haversine miles
 - `test_pipeline_acceptance.py` runs the offline chain, checks an idempotent insert, stamps CLV, and checks settled pnl without opening a socket.
 - `test_pipeline_discord.py` checks slip and ledger embeds, webhook and bot routing, the 10-embed cap, and the picks card (units, the second webhook, and no picks post when `DISCORD_PICKS_WEBHOOK_URL` is unset) through a mock transport.
 - `test_pipeline_projections.py` checks `--show-players` tables and `--charts` PNGs on the offline fixture, including the multipart chart attachment on the tracking webhook and the picks card on `DISCORD_PICKS_WEBHOOK_URL`.
+- `test_ingestion_fallbacks.py` checks the pbpstats-to-V3 box-score and possession fallbacks, including a 2025-26 game that skips pbpstats.
+- `test_lake_schema.py` checks that an all-null `arena` partition unions with a string `arena`, and that `write_games` accepts `"Xfinity Mobile Arena"` after 101 leading nulls.
+- `test_pipeline_live_slate.py` checks the ScoreboardV2 / schedule / Odds API chain and a 2026-27 slate priced from the latest priors plus a cached roster.

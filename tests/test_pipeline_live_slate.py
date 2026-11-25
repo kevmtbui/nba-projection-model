@@ -116,6 +116,38 @@ def test_schedule_rows_keep_unplayed_games_and_played_rows_win() -> None:
     assert "0012600001" not in by_id
 
 
+def test_tbd_schedule_rows_with_non_positive_team_ids_are_skipped() -> None:
+    games = games_from_schedule_rows(
+        [
+            {
+                "gameId": "0022600900",
+                "gameDateEst": "2026-12-16T00:00:00Z",
+                "gameStatusText": "TBD",
+                "homeTeam_teamId": 0,
+                "awayTeam_teamId": 0,
+            },
+            {
+                "gameId": "",
+                "gameDateEst": "2026-12-16T00:00:00Z",
+                "homeTeam_teamId": CELTICS,
+                "awayTeam_teamId": SIXERS,
+            },
+            {
+                "gameId": "0022600901",
+                "gameDateEst": "2026-12-16T00:00:00Z",
+                "gameStatusText": "7:00 pm ET",
+                "homeTeam_teamId": CELTICS,
+                "awayTeam_teamId": SIXERS,
+            },
+        ],
+        season="2026-27",
+        season_type="Regular Season",
+    )
+    assert [game.game_id for game in games] == ["0022600901"]
+    assert games[0].home_team_id == CELTICS
+    assert games[0].away_team_id == SIXERS
+
+
 def test_scoreboard_headers_build_a_slate_game() -> None:
     games = games_from_scoreboard(
         [

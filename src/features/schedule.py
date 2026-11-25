@@ -194,7 +194,8 @@ def games_from_schedule_rows(
             continue
         home_id = _clean_int(_first(row, "homeTeam_teamId", "HOME_TEAM_ID"))
         away_id = _clean_int(_first(row, "awayTeam_teamId", "VISITOR_TEAM_ID"))
-        if home_id is None or away_id is None:
+        # NBA Cup knockout slots are published with team id 0 until the teams are set.
+        if home_id is None or away_id is None or home_id <= 0 or away_id <= 0:
             continue
         status = _text(_first(row, "gameStatusText", "GAME_STATUS_TEXT"))
         played = _is_final(status, _first(row, "gameStatus", "GAME_STATUS_ID"))

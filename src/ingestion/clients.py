@@ -40,10 +40,24 @@ NBA_BROWSER_HEADERS = {
 }
 
 
+# pbpstats v2 (data_nba / stats_nba) has no resultSets for these seasons and
+# the stats.nba.com v2 calls sit in ReadTimeout for 30s. V3 is the source.
+_V3_SEASON_START = 2025
+_MODERN_GAME_PREFIXES = ("00225", "00226")
+_TIMEOUTS = (requests.exceptions.ReadTimeout, TimeoutError)
+
+
 @contextlib.contextmanager
 def _nba_request_headers() -> Iterator[None]:
-    """Force browser-like headers so data.nba.com does not 403 pbpstats."""
-    original = requests.sessions.Session.request
+    """Force browser-like headers so data.nba.com does not 403 pbpstats.
+
+    The patch is installed once. A retry or a second client must not wrap
+    ``Session.request`` again, or the call stack grows a layer per attempt.
+    """
+    current = requests.Session.request
+    if getattr(current, "_nba_patched", False):
+        yield
+        return
 
     def patched(self, method, url, **kwargs):  # type: ignore[no-untyped-def]
         headers = dict(kwargs.get("headers") or {})
@@ -53,13 +67,15 @@ def _nba_request_headers() -> Iterator[None]:
         # data.nba boxscore loader still uses http://; prefer https.
         if isinstance(url, str) and url.startswith("http://data.nba.com"):
             url = "https://" + url[len("http://") :]
-        return original(self, method, url, **kwargs)
+        return current(self, method, url, **kwargs)
 
-    requests.sessions.Session.request = patched  # type: ignore[method-assign]
+    patched._nba_patched = True  # type: ignore[attr-defined]
+    requests.Session.request = patched  # type: ignore[method-assign]
     try:
         yield
     finally:
-        requests.sessions.Session.request = original  # type: ignore[method-assign]
+        if requests.Session.request is patched:
+            requests.Session.request = current  # type: ignore[method-assign]
 
 
 class NbaDataClient:
@@ -191,6 +207,9 @@ class NbaDataClient:
             from pbpstats.resources.enhanced_pbp import FieldGoal, FreeThrow, Turnover
             from pbpstats.resources.enhanced_pbp.rebound import Rebound
 
+            if _prefers_v3(game):
+                return possessions_from_actions(game, _playbyplay_v3_actions(game.game_id))
+
             possessions = None
             for provider in ("data_nba", "stats_nba"):
                 try:
@@ -203,6 +222,14 @@ class NbaDataClient:
                         game.game_id,
                     )
                     continue
+                except _TIMEOUTS as exc:
+                    logger.warning(
+                        "%s possessions timed out for %s: %s",
+                        provider,
+                        game.game_id,
+                        exc,
+                    )
+                    return possessions_from_actions(game, _playbyplay_v3_actions(game.game_id))
                 possessions = getattr(game_obj, "possessions", None)
                 break
             else:
@@ -276,6 +303,8 @@ class NbaDataClient:
         """Load player box-score rows for a game."""
 
         def _fetch() -> list[PlayerBoxScore]:
+            if _prefers_v3(game):
+                return boxscores_from_traditional_v3(game)
             try:
                 game_obj = self._pbp_game(game.game_id, {"Boxscore": "data_nba"})
             except KeyError as exc:
@@ -285,6 +314,9 @@ class NbaDataClient:
                     game.game_id,
                 )
                 return self._boxscore_fallback(game)
+            except _TIMEOUTS as exc:
+                logger.warning("data_nba boxscore timed out for %s: %s", game.game_id, exc)
+                return boxscores_from_traditional_v3(game)
             return _rows_from_box(game, getattr(game_obj, "boxscore", None))
 
         return await self._run_sync(_fetch)
@@ -299,6 +331,23 @@ class NbaDataClient:
         except Exception as exc:  # noqa: BLE001 - the v3 feed is the last box-score source
             logger.warning("stats_nba boxscore failed for %s: %s", game.game_id, exc)
         return boxscores_from_traditional_v3(game)
+
+
+def _prefers_v3(game: GameMeta) -> bool:
+    """True when pbpstats v2 should be skipped for this game.
+
+    2025-26 and 2026-27 regular-season ids start with ``00225`` and ``00226``.
+    Later seasons (and playoff ids from the same years) are selected from the
+    season label so a ``00426`` game does not fall back onto the dead v2 feed.
+    """
+    game_id = str(game.game_id).zfill(10)
+    if game_id.startswith(_MODERN_GAME_PREFIXES):
+        return True
+    try:
+        start = int(str(game.season)[:4])
+    except (TypeError, ValueError):
+        return False
+    return start >= _V3_SEASON_START
 
 
 def _rows_from_box(game: GameMeta, box: Any) -> list[PlayerBoxScore]:

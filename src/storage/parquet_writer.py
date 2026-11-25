@@ -47,8 +47,14 @@ class ParquetLake:
         if not models:
             return []
 
+        from src.features.io import _ENTITY_SCHEMA
+
+        # Default inference only looks at 100 rows. A leading run of nulls
+        # becomes Null, and a later string such as an arena name cannot append.
         rows = [model.model_dump() for model in models]
-        frame = _align_file_schema(entity, pl.DataFrame(rows))
+        frame = _align_file_schema(
+            entity, pl.DataFrame(rows, schema=_ENTITY_SCHEMA[entity])
+        )
         written: list[Path] = []
         for (season, game_date), group in frame.group_by(["season", "game_date"]):
             date_str = str(game_date)

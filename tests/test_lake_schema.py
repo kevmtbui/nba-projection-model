@@ -9,6 +9,7 @@ import polars as pl
 
 from src.features import build_matchup_vectors
 from src.features.io import scan_slate
+from src.schemas import GameMeta
 from src.storage import ParquetLake
 
 OLD = date(2023, 11, 1)
@@ -47,6 +48,28 @@ def test_null_arena_partition_unions_with_a_string_arena(tmp_path: Path) -> None
     slate = build_matchup_vectors(TIP, lake=lake)
     assert set(slate.games) == {"0022600001"}
     assert slate.games["0022600001"].season == "2026-27"
+
+
+def test_arena_string_past_the_inference_window_writes(tmp_path: Path) -> None:
+    games = [
+        GameMeta(
+            game_id=f"{index + 1:010d}",
+            season="2023-24",
+            game_date=date(2023, 10, 24),
+            home_team_id=HOME,
+            away_team_id=AWAY,
+            arena="Xfinity Mobile Arena" if index == 101 else None,
+        )
+        for index in range(105)
+    ]
+    assert [game.arena for game in games[:101]] == [None] * 101
+    assert games[101].arena == "Xfinity Mobile Arena"
+
+    lake = ParquetLake(root=tmp_path / "parquet")
+    written = lake.write_games(games)
+    frame = pl.read_parquet(written)
+    assert frame.schema["arena"] == pl.String
+    assert frame.get_column("arena").drop_nulls().to_list() == ["Xfinity Mobile Arena"]
 
 
 def _write_games(
