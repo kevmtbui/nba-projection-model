@@ -2,12 +2,12 @@
 
 Latents are minutes, points, rebounds, assists, and 3PM. A league correlation
 plus one within-team factor sets the joint draw. Minutes are lognormal, then
-cut for blowouts and fouls. Points follow a concave map of minutes times
-points per minute, with a true-shooting factor, a primary share cap, and a
-minute floor for the middle of the rotation. Threes follow minutes times
-made-threes per minute, so a scorer who does not shoot threes records none.
-Rebounds and assists follow minutes times each player's per-minute rate.
-Counts are rounded so each draw sums to that team pool.
+cut for blowouts and fouls. Points follow minutes times a superlinear
+points-per-minute rate, with a true-shooting factor, a primary share cap, and
+a minute floor for ranks 5–9. Threes follow minutes times made-threes per
+minute, so a scorer who does not shoot threes records none. Rebounds and
+assists follow minutes times each player's per-minute rate. Counts are
+rounded so each draw sums to that team pool.
 """
 
 from __future__ import annotations
@@ -273,19 +273,21 @@ def _scoring_weights(
     roster: np.ndarray,
     latents: np.ndarray,
 ) -> np.ndarray:
-    """Compress ``minutes * pts_per_min`` and cap the resulting point shares.
+    """Weight points by minutes times a superlinear scoring rate.
 
-    True-shooting decay (``ts_factor``) scales the rate before the concave
-    map. Ranks 4 through 9 keep a floor proportional to minutes. The lead
-    option cannot clear 31% of the team total, and every other option is
-    held near 25%.
+    The exponent applies to points per minute only, so minutes stay linear.
+    True-shooting decay (``ts_factor``) scales the weight after that map.
+    Ranks 5 through 9 keep a floor proportional to minutes. The lead option
+    cannot clear 33% of the team total, and every other option is held
+    near 26%.
     """
-    rate = np.maximum(roster["pts_per_min"], 0.0) * np.maximum(roster["ts_factor"], 0.0)
+    ppm = np.maximum(roster["pts_per_min"], 0.0)
+    ts_factor = np.maximum(roster["ts_factor"], 0.0)
+    rate = np.power(ppm, POINT_SHARE_EXPONENT) * ts_factor
     base = np.maximum(minutes, 0.0) * rate
     shock = latents[:, :, _POINTS]
     multiplier = np.exp(_STAT_LOG_SIGMA * shock - 0.5 * _STAT_LOG_SIGMA**2)
-    compressed = np.power(base, POINT_SHARE_EXPONENT) * multiplier
-    return _shape_scoring_weights(compressed, minutes)
+    return _shape_scoring_weights(base * multiplier, minutes)
 
 
 def _shape_scoring_weights(weights: np.ndarray, minutes: np.ndarray) -> np.ndarray:
@@ -300,7 +302,7 @@ def _shape_scoring_weights(weights: np.ndarray, minutes: np.ndarray) -> np.ndarr
 
 
 def _raise_rotation_floors(shares: np.ndarray, minutes: np.ndarray) -> np.ndarray:
-    """Give rotation ranks 4–9 a point share tied to their minute share."""
+    """Give rotation ranks 5–9 a point share tied to their minute share."""
     n_sims, n_players = shares.shape
     if n_players < ROTATION_FLOOR_RANK_START:
         return shares

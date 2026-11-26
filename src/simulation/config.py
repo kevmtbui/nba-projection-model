@@ -23,17 +23,18 @@ PACE_MIN = 88.0
 PACE_MAX = 112.0
 
 # Opening-night scoring mean when no factor, hat, or bucket PPP is finite.
-# 113.5 points per 100 possessions is the modern NBA mean: about 227 points
-# in a 100-possession game. Raw play-by-play rows are not allowed to replace it
-# with a ~105 offensive rating.
-LEAGUE_ORTG = 113.5
+# 115.5 points per 100 possessions. An average 98.5-pace matchup is about
+# 113.8 points per team and a 227.5 total. Raw play-by-play rows are not
+# allowed to replace it with a ~105 offensive rating.
+LEAGUE_ORTG = 115.5
 LEAGUE_PPP = LEAGUE_ORTG / 100.0
 PPP_MIN = 0.70
 PPP_MAX = 1.55
-# League baseline PPP stays inside this band. A possession dump that still
-# contains uncleaned play-by-play rows reports ~1.05 and is lifted to the floor.
-PPP_BASELINE_MIN = 1.125
-PPP_BASELINE_MAX = 1.155
+# League baseline PPP stays inside [1.145, 1.170]. A possession dump that
+# still contains uncleaned play-by-play rows reports ~1.05 and is lifted
+# to the floor.
+PPP_BASELINE_MIN = 1.145
+PPP_BASELINE_MAX = 1.170
 
 LEAGUE_EFG = 0.545
 LEAGUE_TOV = 0.128
@@ -106,23 +107,25 @@ TS_FACTOR_FLOOR = 0.85
 # A partial season stays mostly on the prior two seasons.
 FORM_PRIOR_GAMES = 40.0
 # Games of league-mean PPP mixed into a team that already has a sample.
-# 16 keeps real team-to-team separation while the anchor stays near 1.135 PPP.
+# 16 keeps real team-to-team separation while the anchor stays near 1.155 PPP.
 # Opening night (zero games) keeps the structural or hat rating.
 RATING_PRIOR_GAMES = 16.0
 # Rotation scoring rate. 0.45 points per minute is about 16 points in 35 minutes.
 PTS_PER_MIN_PRIOR = 0.45
-# A 60-minute rookie is still ~79% of the way back to 0.45. A multi-season
+# A 60-minute rookie is still two-thirds of the way back to 0.45. A multi-season
 # star, with thousands of minutes, is no longer flattened toward that rate.
-PTS_PER_MIN_PRIOR_MINUTES = 220.0
-# Concave map on minutes * points-per-minute, then share caps.
-# 0.90 leaves a #1 option near 25–31 points on a 113–115 point team.
-POINT_SHARE_EXPONENT = 0.90
-POINT_SHARE_CAP = 0.31
-SECONDARY_POINT_SHARE_CAP = 0.25
+PTS_PER_MIN_PRIOR_MINUTES = 120.0
+# Superlinear in points per minute and linear in minutes, then share caps.
+# 1.25 puts a 0.85–0.95 ppm star near 27–32 points on a 114-point team,
+# a 0.65–0.75 ppm second option near 20–24, and a 0.35–0.45 ppm starter
+# in the 4–5 slots near 9–13.
+POINT_SHARE_EXPONENT = 1.25
+POINT_SHARE_CAP = 0.33
+SECONDARY_POINT_SHARE_CAP = 0.26
 # Ranks are 1-based by minutes. These players keep a minute-proportional floor.
-ROTATION_FLOOR_RANK_START = 4
+ROTATION_FLOOR_RANK_START = 5
 ROTATION_FLOOR_RANK_END = 9
-ROTATION_MINUTE_FLOOR = 0.35
+ROTATION_MINUTE_FLOOR = 0.20
 # Standard home court, points per 100 (~+2.5 to +3.0 points, ~+0.025 PPP).
 HCA_PRIOR_PER_100 = 2.75
 HCA_MIN_PER_100 = 2.5

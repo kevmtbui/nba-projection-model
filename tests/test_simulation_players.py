@@ -113,13 +113,45 @@ def test_one_team_does_not_project_two_thirty_point_scorers() -> None:
     draws = simulate_players(_params(roster), _scores(4_000, (29, 29, 29, 28), (28, 28, 28, 28)), _rng(11))
     means = np.sort(draws.points[:, draws.team_id == HOME].mean(axis=0))[::-1]
 
-    assert 25.0 <= means[0] <= 31.0
-    assert 18.0 <= means[1] <= 23.0
-    assert 13.0 <= means[2] <= 17.0
-    assert 8.0 <= means[3] <= 12.6
-    assert 8.0 <= means[4] <= 12.0
+    assert 30.0 <= means[0] <= 33.0
+    assert 20.0 <= means[1] <= 24.0
+    assert 14.5 <= means[2] <= 17.5
+    assert 10.0 <= means[3] <= 13.0
+    assert 9.0 <= means[4] <= 12.0
     assert int(np.sum(means >= 30.0)) <= 1
     assert int(np.sum(means >= 28.0)) <= 1
+
+
+def test_scoring_rate_separates_stars_on_a_114_point_team() -> None:
+    """Minutes stay linear. The exponent is on points per minute only."""
+    quarters = (29, 28, 29, 28)
+    lineups = (
+        [(33.0, 0.85), (33.0, 0.65), (32.0, 0.55), (30.0, 0.35), (28.0, 0.35)],
+        [(34.0, 0.90), (33.0, 0.70), (32.0, 0.55), (30.0, 0.40), (28.0, 0.40)],
+        [(35.0, 0.95), (34.0, 0.75), (32.0, 0.55), (31.0, 0.45), (30.0, 0.45)],
+    )
+    bench = [(24.0, 0.34), (20.0, 0.30), (16.0, 0.26), (14.0, 0.22), (12.0, 0.18)]
+    for index, starters in enumerate(lineups):
+        roster = np.array(
+            [
+                _row(player_id, HOME, mpg=mpg, usage=0.20, starter=player_id <= 5, pts_per_min=ppm)
+                for player_id, (mpg, ppm) in enumerate([*starters, *bench], start=1)
+            ]
+            + [_row(20, AWAY, mpg=34.0, usage=0.20, starter=True, pts_per_min=0.50)],
+            dtype=PLAYER_DTYPE,
+        )
+        draws = simulate_players(
+            _params(roster),
+            _scores(4_000, quarters, (28, 28, 28, 28)),
+            _rng(11 + index),
+        )
+        home = draws.team_id == HOME
+        means = draws.points[:, home].mean(axis=0)
+        assert float(means.sum()) == pytest.approx(114.0)
+        assert 27.0 <= float(means[0]) <= 32.0
+        assert 20.0 <= float(means[1]) <= 24.0
+        assert 9.0 <= float(means[3]) <= 13.0
+        assert 9.0 <= float(means[4]) <= 13.0
 
 
 def test_rookie_scoring_rate_shrinks_toward_the_rotation_prior() -> None:
@@ -143,7 +175,7 @@ def test_rookie_scoring_rate_shrinks_toward_the_rotation_prior() -> None:
         team_ids=(HOME,),
     )
     rookie = priors.filter(pl.col("player_id") == 1).row(0, named=True)
-    assert float(rookie["pts_per_min"]) < 0.70
+    assert 0.60 <= float(rookie["pts_per_min"]) < 0.70
     roster = np.array(
         [
             _row(
@@ -164,8 +196,10 @@ def test_rookie_scoring_rate_shrinks_toward_the_rotation_prior() -> None:
     )
     draws = simulate_players(_params(roster), _scores(3_000, (29, 29, 29, 28), (28, 28, 28, 28)), _rng(13))
     rookie_points = draws.points[:, draws.player_id == 1].mean()
-    # Two games at 34 points still land near a third option, not a 25-point role.
-    assert 13.0 <= float(rookie_points) <= 19.0
+    # Two games at 34 points are 56 minutes. The 120-minute prior keeps that
+    # rate near 0.69, and the projection stays well under 35 points.
+    assert 20.0 <= float(rookie_points) <= 28.0
+    assert float(rookie_points) < 35.0
 
 
 def test_non_shooter_projects_zero_threes_while_scoring() -> None:

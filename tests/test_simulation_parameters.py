@@ -19,6 +19,7 @@ from src.simulation.config import (
     LEAGUE_EFG,
     LEAGUE_ORTG,
     LEAGUE_PPP,
+    PPP_BASELINE_MAX,
     PPP_BASELINE_MIN,
     PPP_MAX,
     PTS_PER_MIN_PRIOR,
@@ -95,6 +96,21 @@ def test_null_matchup_uses_league_priors() -> None:
     low = prepare_game(_matchup(pace=PaceBlock(expected_pace=70.0)))
     assert high.pace_mu == pytest.approx(112.0)
     assert low.pace_mu == pytest.approx(88.0)
+    slow = prepare_game(
+        _matchup(
+            home=TeamSide(pace_shrunk=97.0),
+            away=TeamSide(pace_shrunk=98.0),
+            pace=PaceBlock(expected_pace=97.5),
+        )
+    )
+    assert slow.pace_mu == pytest.approx(98.75)
+    from_sides = prepare_game(
+        _matchup(home=TeamSide(pace_shrunk=96.0), away=TeamSide(pace_shrunk=98.0))
+    )
+    assert from_sides.pace_mu == pytest.approx(98.5)
+    held = prepare_game(_matchup(pace=PaceBlock(expected_pace=101.0)))
+    assert held.pace_mu == pytest.approx(101.0)
+    assert 98.5 * LEAGUE_PPP == pytest.approx(113.8, abs=0.05)
 
 
 def test_broken_possession_feed_uses_league_pace_and_scoring() -> None:
@@ -467,6 +483,11 @@ def test_possession_sample_replaces_rates_with_a_positive_denominator() -> None:
     baseline = baseline_from_frames(pl.DataFrame(), possessions, boxes, TIP)
 
     assert baseline.ppp == pytest.approx(PPP_BASELINE_MIN)
+    assert PPP_BASELINE_MIN == pytest.approx(1.145)
+    assert PPP_BASELINE_MAX == pytest.approx(1.170)
+    rich = possessions.with_columns(pl.Series("points_scored", [8, 8]))
+    high = baseline_from_frames(pl.DataFrame(), rich, boxes, TIP)
+    assert high.ppp == pytest.approx(PPP_BASELINE_MAX)
     assert baseline.efg == pytest.approx(0.75)
     assert baseline.tov_pct == pytest.approx(0.0)
     assert baseline.oreb_pct == pytest.approx(1.0)

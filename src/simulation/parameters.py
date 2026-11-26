@@ -54,6 +54,9 @@ from src.simulation.priors import LeagueBaseline, cap_rotation, empty_players, f
 # broken clock (zero-duration possessions), not a fast or slow team.
 _PACE_TRUST_LO = 70.0
 _PACE_TRUST_HI = 130.0
+# Shrunk paces under 99 are halfway back to the league 100. A 97-possession
+# matchup becomes 98.5, and 98.5 * 1.155 PPP is about 113.8 points per team.
+_SLOW_PACE = 99.0
 # Modern team floors. A sample below these is missing makes, threes, or boards.
 _FT_PCT_FLOOR = 0.65
 _OREB_FLOOR = 0.15
@@ -392,6 +395,8 @@ def _pace_mu(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
     raw = _raw_pace(matchup, baseline)
     if _pace_broken(raw):
         return LEAGUE_PACE
+    if _underlying_pace(matchup, baseline) < _SLOW_PACE:
+        raw = 0.5 * raw + 0.5 * LEAGUE_PACE
     return float(min(max(raw, PACE_MIN), PACE_MAX))
 
 
@@ -409,12 +414,24 @@ def _pace_sigma(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
 
 
 def _raw_pace(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
+    return _underlying_pace(matchup, baseline) + _zero(matchup.context.crew_pace_delta)
+
+
+def _underlying_pace(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
+    """Possession estimate before the crew nudge.
+
+    ``expected_pace`` is the mean of the two shrunk team paces. When that
+    field is empty, use the same mean, and the league pace if either side
+    is missing.
+    """
     expected = _finite(matchup.pace.expected_pace)
-    if expected is None:
-        home = _finite(matchup.home.pace_shrunk)
-        away = _finite(matchup.away.pace_shrunk)
-        expected = baseline.pace if home is None or away is None else 0.5 * (home + away)
-    return expected + _zero(matchup.context.crew_pace_delta)
+    if expected is not None:
+        return expected
+    home = _finite(matchup.home.pace_shrunk)
+    away = _finite(matchup.away.pace_shrunk)
+    if home is None or away is None:
+        return baseline.pace
+    return 0.5 * (home + away)
 
 
 def _pace_broken(raw: float) -> bool:

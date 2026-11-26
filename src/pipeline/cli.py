@@ -117,8 +117,6 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
                 priced.slip,
                 url=args.discord_url,
                 client=client,
-                files=chart_paths if args.charts else None,
-                simulations=priced.simulations,
                 slate=priced.slate,
                 pairs=priced.pairs,
             )
@@ -231,7 +229,7 @@ def _table(headers: list[str], rows: list[list[object]]) -> str:
 
 
 def _discord_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--discord", action="store_true", help="Post the summary embed")
+    parser.add_argument("--discord", action="store_true", help="Post the compact slate slip")
     parser.add_argument("--discord-url", default=None, help="Webhook URL override")
 
 

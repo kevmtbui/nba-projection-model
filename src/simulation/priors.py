@@ -895,12 +895,12 @@ def _history_shooting(sample: pl.DataFrame, team_id: int, season: str) -> dict[s
 
 
 def _shrink_pts_per_min(players: pl.DataFrame, history_minutes: dict[int, float]) -> pl.DataFrame:
-    """Regress points per minute toward a rotation rate with a 220-minute prior.
+    """Regress points per minute toward a rotation rate with a 120-minute prior.
 
     Current minutes plus any prior-season minutes already blended into the
     rate are the sample. A rookie with about 60 minutes and no prior season
-    is still ~79% of the way back to 0.45 points per minute. A multi-season
-    star keeps the rate the minutes already earned.
+    is still about two-thirds of the way back to 0.45 points per minute. A
+    multi-season star keeps the rate the minutes already earned.
     """
     if players.is_empty():
         return players
@@ -1034,7 +1034,7 @@ def _possession_baseline(
     tov = float(totals["turnovers"])
     misses = fga - float(totals["field_goals_made"])
     # Row count is the possession denominator only after junk play-by-play
-    # rows have been dropped. The result is still held to the modern NBA band
+    # rows have been dropped. The result is still held inside [1.145, 1.170]
     # so a dirty dump cannot publish a ~1.05 league prior.
     ppp = float(totals["points_scored"]) / n
     ppp = min(max(ppp, PPP_BASELINE_MIN), PPP_BASELINE_MAX)

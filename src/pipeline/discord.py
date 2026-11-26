@@ -1,13 +1,12 @@
-"""Discord embeds for a sized slip, the simulated slate, and a settled ledger.
+"""Discord posts for a sized slip, the public picks card, and a settled ledger.
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
-A message holds at most 10 embeds and 6,000 characters. HTTP 429 waits
-``retry_after`` seconds, then tries again. The tracking post includes one
-embed per simulated game (score, spread, draw win rates, and the top four
-players at 20 minutes or more) even when the slip has no bets. Chart
-attachments ride along as ``multipart/form-data`` on that same post: one
-slate overview, and an edge chart when the slip has bets.
+The slate post is one message: a header and one line per bet, sorted by EV.
+An empty slip is a single sentence. Player box scores stay on the CLI, and
+chart PNGs stay on disk. HTTP 429 waits ``retry_after`` seconds, then tries
+again. The message text stays inside 2,000 characters, or one embed
+description of 4,096 when a long slip needs the extra room.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts a second,
 unit-sized card there when the slip has at least one bet. An empty slip
@@ -46,6 +45,7 @@ API_MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
 
 _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
+_MAX_CONTENT = 2000
 _MAX_FIELD = 1024
 _MAX_FILES = 10
 _NAME_WIDTH = 22
@@ -140,17 +140,27 @@ def post_slip(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST the tracking card. ``files`` are PNG charts sent with the embeds.
+    """POST one compact slip. Charts and box scores are not uploaded.
 
-    Simulated games are included when ``simulations`` is set, including a
-    slip that sized zero bets. Charts stay on this route.
+    ``files`` and ``simulations`` are accepted so callers can keep passing
+    them. The webhook body is JSON, with no attachments. A slip that fits
+    in 2,000 characters is message content. A longer slip is one embed
+    description, still a single request.
     """
-    return post_embeds(
-        tracking_embeds(slip, simulations=simulations, slate=slate, pairs=pairs),
-        url=url,
-        client=client,
-        files=files,
-    )
+    del files, simulations
+    text = _slate_message(slip, pairs=pairs, slate=slate)
+    if len(text) <= _MAX_CONTENT:
+        payload: dict[str, Any] = {"content": text}
+    else:
+        payload = {"embeds": [{"description": _clip(text, 4096), "color": _COLOR}]}
+    target, headers = _route(url)
+    owns = client is None
+    http = client if client is not None else httpx.Client(timeout=10.0)
+    try:
+        return _send(http, target, payload, headers)
+    finally:
+        if owns:
+            http.close()
 
 
 def post_report(
@@ -273,6 +283,115 @@ def post_embeds(
     finally:
         if owns:
             http.close()
+
+
+def _slate_message(
+    slip: BetSlip,
+    *,
+    pairs: Sequence[MarketPair] = (),
+    slate: MatchupSlate | None = None,
+) -> str:
+    """One header and one bet line, or the empty-slate sentence."""
+    day = "n/a" if slip.target_date is None else slip.target_date.isoformat()
+    if not slip.bets:
+        return f"NBA Slate {day} | No +EV bets found."
+    header = (
+        f"NBA Slate {day} | Bets: {len(slip.bets)} | "
+        f"Staked: {_compact_dollars(slip.slate_stake_amount)} ({_compact_pct(slip.slate_stake_pct)}) | "
+        f"Exp Profit: {_compact_dollars(slip.expected_profit, signed=True)}"
+    )
+    matchups = _slate_matchups(pairs, slate)
+    ordered = sorted(enumerate(slip.bets), key=lambda item: (-item[1].ev, -item[1].edge, item[0]))
+    lines = [
+        _bet_line(bet, matchups.get(bet.game_id, ("AWY", "HME")))
+        for _index, bet in ordered
+    ]
+    return "\n".join([header, *lines])
+
+
+def _slate_matchups(
+    pairs: Sequence[MarketPair],
+    slate: MatchupSlate | None,
+) -> dict[str, tuple[str, str]]:
+    found: dict[str, tuple[str, str]] = {}
+    for pair in pairs:
+        key = _game_key(pair.game_id)
+        if key is None:
+            continue
+        away = _tricode(pair.away_team) or "AWY"
+        home = _tricode(pair.home_team) or "HME"
+        found[key] = (away, home)
+    if slate is None:
+        return found
+    for game_id, vector in slate.games.items():
+        key = _game_key(game_id)
+        if key is None or key in found:
+            continue
+        away = _abbr_for_id(vector.away_team_id) or "AWY"
+        home = _abbr_for_id(vector.home_team_id) or "HME"
+        found[key] = (away, home)
+    return found
+
+
+def _game_key(game_id: str | None) -> str | None:
+    if not game_id:
+        return None
+    text = game_id.strip()
+    if text.isdigit():
+        return text.zfill(10)
+    return text
+
+
+def _bet_line(bet: BetRecommendation, teams: tuple[str, str]) -> str:
+    away, home = teams
+    return (
+        f"• {away}@{home} | {_market_label(bet, away, home)} @ {bet.decimal_odds:.2f} "
+        f"({_book_name(bet.book)}) | {_compact_dollars(bet.stake_amount)} "
+        f"({_compact_pct(bet.stake_pct)}) | EV {_compact_pct(bet.ev, signed=True)} | "
+        f"Edge {_compact_pct(bet.edge, signed=True)}"
+    )
+
+
+def _market_label(bet: BetRecommendation, away: str, home: str) -> str:
+    if bet.market is MarketKey.h2h:
+        return f"{_bet_team(bet, away, home)} ML"
+    if bet.market is MarketKey.spreads:
+        line = "" if bet.line is None else f" {_signed_number(bet.line)}"
+        return f"{_bet_team(bet, away, home)}{line}"
+    side = "Over" if bet.side is Side.over else "Under"
+    line = "" if bet.line is None else f" {_plain_number(bet.line)}"
+    if bet.market is MarketKey.totals:
+        return f"{side}{line}".strip()
+    if bet.market is MarketKey.team_totals:
+        return f"{_bet_team(bet, away, home)} {side}{line}".strip()
+    subject = bet.subject or side
+    return f"{subject} {side}{line}".strip()
+
+
+def _bet_team(bet: BetRecommendation, away: str, home: str) -> str:
+    if bet.side is Side.home:
+        return home
+    if bet.side is Side.away:
+        return away
+    coded = _tricode(bet.subject)
+    return coded or (bet.subject or bet.side.value.title())
+
+
+def _compact_dollars(value: float, *, signed: bool = False) -> str:
+    rounded = _round_half_away(value)
+    if signed:
+        sign = "+" if rounded >= 0 else "-"
+        return f"{sign}${abs(rounded)}"
+    if rounded < 0:
+        return f"-${abs(rounded)}"
+    return f"${rounded}"
+
+
+def _compact_pct(value: float, *, signed: bool = False) -> str:
+    number = value * 100.0
+    if signed:
+        return f"{number:+.1f}%"
+    return f"{number:.1f}%"
 
 
 def _slip_summary(slip: BetSlip) -> dict[str, Any]:

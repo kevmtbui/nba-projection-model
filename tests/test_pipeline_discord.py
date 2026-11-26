@@ -21,7 +21,6 @@ from src.pipeline.discord import (
     post_slip,
     projection_embeds,
     report_embeds,
-    slip_embeds,
 )
 from src.simulation.schema import (
     GameSimulation,
@@ -68,21 +67,16 @@ def test_slip_and_ledger_embeds_post_without_a_socket(monkeypatch: pytest.Monkey
     assert len(seen) == 2
     assert str(seen[-1].url) == WEBHOOK
     assert "authorization" not in seen[-1].headers
+    assert seen[-1].headers["content-type"].startswith("application/json")
     body = json.loads(seen[-1].content)
-    embeds = body["embeds"]
-    assert len(embeds) <= 10
-    assert _measure(embeds) <= 6000
-    blob = json.dumps(embeds)
-    assert "2024-11-20" in blob
-    assert "$10,000.00" in blob
-    assert "$100.00" in blob
-    assert "$5.00" in blob
-    assert "draftkings" in blob
-    assert "player_points" in blob
-    assert "over 27.5 Jayson Tatum" in blob
-    assert "2.0000" in blob
-    assert "5.00%" in blob
-    assert "2.00%" in blob
+    assert "embeds" not in body
+    assert body["content"] == "\n".join(
+        (
+            "NBA Slate 2024-11-20 | Bets: 1 | Staked: $100 (1.0%) | Exp Profit: +$5",
+            "• AWY@HME | Jayson Tatum Over 27.5 @ 2.00 (DraftKings) | $100 (1.0%) | EV +5.0% | Edge +2.0%",
+        )
+    )
+    assert len(body["content"]) <= 2000
 
     report = LedgerReport(
         target_date=TIP,
@@ -140,20 +134,91 @@ def test_bot_token_route_and_url_override(monkeypatch: pytest.MonkeyPatch) -> No
     assert "authorization" not in seen[1].headers
 
 
-def test_more_than_ten_bets_truncates_embeds() -> None:
-    embeds = slip_embeds(_slip(11))
-    assert len(embeds) == 10
-    assert _measure(embeds) <= 6000
-    blob = json.dumps(embeds)
-    assert "truncated 2" in blob
-    assert "Player 00" in blob
-    assert "Player 08" in blob
-    assert "Player 09" not in blob
-    assert "Player 10" not in blob
+def test_slate_posts_every_bet_in_one_message_without_charts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    chart = tmp_path / "slate_projections.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\n")
+    edges = tmp_path / "slate_edges.png"
+    edges.write_bytes(b"\x89PNG\r\n\x1a\n")
+    slip = _slip(11)
+    slate, simulations, pairs = _projected_slate()
+    seen: list[httpx.Request] = []
 
-    long = slip_embeds(_slip(3, subject_len=5000))
-    assert len(long) <= 10
-    assert _measure(long) <= 6000
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(
+            slip,
+            url=WEBHOOK,
+            client=client,
+            files=[chart, edges],
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+        )
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.headers["content-type"].startswith("application/json")
+    assert b"\x89PNG" not in request.content
+    assert b"files[" not in request.content
+    assert b"slate_projections.png" not in request.content
+    assert b"slate_edges.png" not in request.content
+    body = json.loads(request.content)
+    text = body["content"]
+    assert text.startswith("NBA Slate 2024-11-20 | Bets: 11 |")
+    assert "embeds" not in body
+    assert len(text) <= 2000
+    for index in range(11):
+        assert f"Player {index:02d} Over" in text
+    assert "36.0" not in text
+    assert "Payton Pritchard" not in text
+    # The slate lookup replaces the unknown-team fallback.
+    assert "PHI@BOS" in text
+    assert "AWY@HME" not in text
+
+
+def test_moneyline_slip_is_one_line_sorted_by_ev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slip = _moneyline_slip()
+    slate = MatchupSlate(
+        target_date=TIP,
+        feature_cutoff=TIP,
+        games={
+            "0022400991": MatchupVector(
+                game_id="0022400991",
+                season="2024-25",
+                home_team_id=1610612750,
+                away_team_id=1610612763,
+            )
+        },
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(slip, url=WEBHOOK, client=client, slate=slate)
+    assert len(seen) == 1
+    assert seen[0].headers["content-type"].startswith("application/json")
+    assert b"files[" not in seen[0].content
+    text = json.loads(seen[0].content)["content"]
+    lines = text.splitlines()
+    assert lines[0] == "NBA Slate 2024-11-20 | Bets: 2 | Staked: $191 (1.9%) | Exp Profit: +$30"
+    assert lines[1] == "• MEM@MIN | MEM ML @ 3.25 (BetRivers) | $91 (0.9%) | EV +27.0% | Edge +9.2%"
+    assert lines[2].startswith("• MEM@MIN | MIN -3.5 @ 1.91 (FanDuel) | $100 (1.0%) | EV +5.0%")
+    assert lines[1].index("EV +27.0%") < text.index("EV +5.0%")
+    assert len(text) <= 2000
 
 
 def test_offline_discord_skips_live_http_unless_a_client_is_injected(
@@ -357,10 +422,10 @@ def test_run_posts_the_public_card_only_when_the_picks_webhook_is_set(
     bot = "https://discord.com/api/v10/channels/42/messages"
     assert urls == [bot, bot, bot]
     assert all(request.headers["authorization"] == "Bot secret" for request in seen)
-    private = json.dumps(json.loads(seen[0].content))
-    assert "$10,000.00" in private
-    assert "NBA Model Picks" not in private
-    assert "0 bets" in private
+    private = json.loads(seen[0].content)
+    assert private["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
+    assert "NBA Model Picks" not in private["content"]
+    assert "$" not in private["content"]
     ledger = json.dumps(json.loads(seen[1].content))
     assert "Ledger" in ledger
     assert "NBA Model Picks" not in ledger
@@ -451,7 +516,7 @@ def test_projection_fields_stay_inside_discord_limits() -> None:
             assert len(field["value"]) <= 1024
 
 
-def test_zero_bet_slate_posts_game_embeds_and_keeps_picks_silent(
+def test_zero_bet_slate_posts_one_line_and_keeps_picks_silent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _refuse_sockets(monkeypatch)
@@ -478,15 +543,15 @@ def test_zero_bet_slate_posts_game_embeds_and_keeps_picks_silent(
     assert posted.status_code == 204
     assert [str(request.url) for request in seen] == [WEBHOOK]
     body = json.loads(seen[0].content)
-    assert body["embeds"][0]["description"] == "0 bets"
-    titles = [embed["title"] for embed in body["embeds"]]
-    assert "PHI @ BOS" in titles
-    assert "NBA Model Picks" not in json.dumps(body)
-    assert all(len(body["embeds"]) <= 10 for _request in seen)
-    assert _measure(body["embeds"]) <= 6000
+    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
+    assert "embeds" not in body
+    assert "PHI" not in body["content"]
+    assert "Jayson Tatum" not in body["content"]
+    assert "NBA Model Picks" not in body["content"]
+    assert len(body["content"]) <= 2000
 
 
-def test_projection_embeds_batch_at_ten_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_empty_slate_is_one_message_even_with_many_games(monkeypatch: pytest.MonkeyPatch) -> None:
     _refuse_sockets(monkeypatch)
     _clear_env(monkeypatch)
     slate, simulations, pairs = _projected_slate(games=11)
@@ -505,21 +570,14 @@ def test_projection_embeds_batch_at_ten_messages(monkeypatch: pytest.MonkeyPatch
             slate=slate,
             pairs=pairs,
         )
-    assert len(seen) >= 2
-    titles: list[str] = []
-    for request in seen:
-        body = json.loads(request.content)
-        assert len(body["embeds"]) <= 10
-        assert _measure(body["embeds"]) <= 6000
-        for embed in body["embeds"]:
-            titles.append(embed["title"])
-            for field in embed.get("fields") or []:
-                assert len(field["value"]) <= 1024
-    assert titles.count("PHI @ BOS") == 11
-    assert titles[0].startswith("Slate ")
+    assert len(seen) == 1
+    body = json.loads(seen[0].content)
+    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
+    assert "PHI @ BOS" not in body["content"]
+    assert "embeds" not in body
 
 
-def test_projection_pngs_upload_as_multipart_batches(
+def test_chart_files_are_not_uploaded_with_the_slate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -547,20 +605,17 @@ def test_projection_pngs_upload_as_multipart_batches(
             slate=slate,
             pairs=pairs,
         )
-    assert len(seen) == 2
-    first, second = seen
-    assert first.headers["content-type"].startswith("multipart/form-data")
-    assert second.headers["content-type"].startswith("multipart/form-data")
-    assert b"payload_json" in first.content
-    assert b"PHI @ BOS" in first.content
-    assert b"62.0%" in first.content
-    assert b"22.4 (18-27)" in first.content
-    assert first.content.count(b'name="files[') == 10
-    assert b'name="files[0]"' in first.content
-    assert b"\x89PNG" in first.content
-    assert b"projection charts" in second.content
-    assert b"PHI @ BOS" not in second.content
-    assert second.content.count(b'name="files[') == 1
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.headers["content-type"].startswith("application/json")
+    assert b"payload_json" not in request.content
+    assert b"\x89PNG" not in request.content
+    assert b'name="files[' not in request.content
+    assert b"slate_projections.png" not in request.content
+    body = json.loads(request.content)
+    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
+    assert "PHI" not in body["content"]
+    assert "22.4" not in body["content"]
 
 
 def _measure(embeds: list[dict]) -> int:
@@ -703,6 +758,56 @@ def _range(mean: float, low: float, high: float) -> StatSummary:
     return StatSummary(
         mean=mean,
         quantiles=QuantileSet(q=[0.25, 0.50, 0.75], value=[low, mean, high]),
+    )
+
+
+def _moneyline_slip() -> BetSlip:
+    """A higher-EV moneyline listed after a spread, so the post must sort."""
+    ml_pct = 0.0091
+    spread_pct = 0.01
+    ml_amount = ml_pct * BANKROLL
+    spread_amount = spread_pct * BANKROLL
+    moneyline = _custom_bet(
+        MarketKey.h2h,
+        Side.away,
+        None,
+        None,
+        "betrivers",
+        3.25,
+        ml_pct,
+        0.27,
+        0.092,
+        0.40,
+    )
+    spread = _custom_bet(
+        MarketKey.spreads,
+        Side.home,
+        -3.5,
+        None,
+        "fanduel",
+        1.91,
+        spread_pct,
+        0.05,
+        0.02,
+        0.52,
+    )
+    config = SizingConfig(bankroll=BANKROLL)
+    return BetSlip(
+        target_date=TIP,
+        bankroll=BANKROLL,
+        config=config,
+        bets=[spread, moneyline],
+        slate_stake_pct=ml_pct + spread_pct,
+        slate_stake_amount=ml_amount + spread_amount,
+        expected_profit=spread.expected_profit + moneyline.expected_profit,
+        games=[
+            GameExposure(
+                game_id="0022400991",
+                stake_pct=ml_pct + spread_pct,
+                n_bets=2,
+                exposure=Exposure.independent,
+            )
+        ],
     )
 
 

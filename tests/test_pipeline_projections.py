@@ -146,14 +146,13 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     assert chart.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert len(seen) == 1
     assert str(seen[0].url) == WEBHOOK
-    assert seen[0].headers["content-type"].startswith("multipart/form-data")
+    assert seen[0].headers["content-type"].startswith("application/json")
     body = seen[0].content
-    assert b"payload_json" in body
-    assert b"Slate 2024-11-20" in body
-    assert b"$10,000.00" in body
-    assert b"slate_projections.png" in body
-    assert b"\x89PNG" in body
-    assert b'name="files[0]"' in body
+    assert b"NBA Slate 2024-11-20" in body
+    assert b"slate_projections.png" not in body
+    assert b"\x89PNG" not in body
+    assert b'name="files[0]"' not in body
+    assert b"$10,000.00" not in body
 
 
 def test_run_discord_posts_charts_privately_and_picks_publicly(
@@ -200,11 +199,11 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     assert code == 0
     assert [str(request.url) for request in seen] == [WEBHOOK, PICKS]
     private, public = seen
-    assert private.headers["content-type"].startswith("multipart/form-data")
-    assert b"Slate 2024-11-20" in private.content
-    assert b"$10,000.00" in private.content
-    assert b"slate_projections.png" in private.content
-    assert b"\x89PNG" in private.content
+    assert private.headers["content-type"].startswith("application/json")
+    assert b"NBA Slate 2024-11-20" in private.content
+    assert b"$10,000.00" not in private.content
+    assert b"slate_projections.png" not in private.content
+    assert b"\x89PNG" not in private.content
     assert public.headers["content-type"].startswith("application/json")
     assert "NBA Model Picks — 2024-11-20".encode() in public.content
     assert b"1u = 1% bankroll" in public.content
