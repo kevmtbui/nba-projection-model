@@ -40,9 +40,10 @@ class SlateRun:
     """Sized slip and the edge book it was cut from. Stakes are not resized later.
 
     ``simulations``, ``slate``, and ``pairs`` are the same objects the slip was
-    priced from. The CLI prints box scores from them. This result does not
-    render charts or post to Discord; ``--charts`` only writes PNGs under the
-    reports directory.
+    priced from. The CLI prints box scores from them and posts Discord from
+    them: the private webhook gets the condensed slip and game scores, and a
+    different picks webhook gets the member card. ``--charts`` only writes
+    PNGs under the reports directory.
     """
 
     slip: BetSlip

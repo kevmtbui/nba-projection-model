@@ -178,8 +178,8 @@ def test_slate_posts_every_bet_in_one_message_without_charts(
         assert f"Player {index:02d} Over" in text
     assert "36.0" not in text
     assert "Payton Pritchard" not in text
-    # The slate lookup replaces the unknown-team fallback.
-    assert "PHI@BOS" in text
+    assert "Jayson Tatum" not in text
+    assert "PHI@BOS: 109.0 - 115.5 | Total 224.5 | Spread BOS -6.5 | BOS 62.0% vs PHI 35.0%" in text
     assert "AWY@HME" not in text
 
 
@@ -420,18 +420,14 @@ def test_run_posts_the_public_card_only_when_the_picks_webhook_is_set(
         ) == 0
     urls = [str(request.url) for request in seen]
     bot = "https://discord.com/api/v10/channels/42/messages"
-    assert urls == [bot, PICKS, bot, bot]
-    assert seen[0].headers["authorization"] == "Bot secret"
-    assert "authorization" not in seen[1].headers
-    assert seen[2].headers["authorization"] == "Bot secret"
-    assert seen[3].headers["authorization"] == "Bot secret"
+    assert urls == [bot, bot, bot]
+    assert all(request.headers["authorization"] == "Bot secret" for request in seen)
     private = json.loads(seen[0].content)
     assert private["embeds"] == []
     assert private["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
-    assert json.loads(seen[1].content) == private
     assert "NBA Model Picks" not in private["content"]
     assert "$" not in private["content"]
-    ledger = json.dumps(json.loads(seen[2].content))
+    ledger = json.dumps(json.loads(seen[1].content))
     assert "Ledger" in ledger
     assert "NBA Model Picks" not in ledger
 
@@ -490,6 +486,43 @@ def test_run_discord_posts_one_compact_slip_when_the_webhooks_match(
     body = json.loads(request.content)
     assert body["embeds"] == []
     assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
+
+
+def test_private_slip_and_public_picks_stay_on_their_own_webhooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", WEBHOOK)
+    monkeypatch.setenv("DISCORD_PICKS_WEBHOOK_URL", PICKS)
+    slip, pair, simulations = _member_slate()
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(slip, client=client, pairs=[pair], simulations=simulations)
+        post_picks(slip, url=PICKS, client=client, pairs=[pair], simulations=simulations)
+    assert [str(request.url) for request in seen] == [WEBHOOK, PICKS]
+    private = json.loads(seen[0].content)
+    assert private["embeds"] == []
+    assert seen[0].headers["content-type"].startswith("application/json")
+    assert b"\x89PNG" not in seen[0].content
+    assert b"files[" not in seen[0].content
+    assert private["content"].startswith("NBA Slate 2024-11-20 | Bets: 3 |")
+    assert "- DET@ORL | " in private["content"]
+    assert "DET@ORL: 108.4 - 110.1 | Total 218.5 | Spread ORL -1.7 | ORL 55.0% vs DET 45.0%" in private["content"]
+    assert "Kelly" not in private["content"]
+    public = json.loads(seen[1].content)
+    posted = json.dumps(public)
+    assert public["embeds"][0]["title"] == "NBA Model Picks — 2024-11-20"
+    assert "1u = 1% bankroll" in posted
+    assert "$" not in posted
+    assert "Edge" not in posted
+    assert "slate_projections.png" not in posted
+    assert b"\x89PNG" not in seen[1].content
 
 
 def test_post_picks_uses_the_picks_webhook_without_opening_a_socket(
@@ -596,9 +629,13 @@ def test_zero_bet_slate_posts_one_line_and_keeps_picks_silent(
     assert posted.status_code == 204
     assert [str(request.url) for request in seen] == [WEBHOOK]
     body = json.loads(seen[0].content)
-    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
     assert body["embeds"] == []
-    assert "PHI" not in body["content"]
+    assert body["content"] == "\n\n".join(
+        (
+            "NBA Slate 2024-11-20 | No +EV bets found.",
+            "PHI@BOS: 109.0 - 115.5 | Total 224.5 | Spread BOS -6.5 | BOS 62.0% vs PHI 35.0%",
+        )
+    )
     assert "Jayson Tatum" not in body["content"]
     assert "NBA Model Picks" not in body["content"]
     assert len(body["content"]) <= 2000
@@ -625,9 +662,14 @@ def test_empty_slate_is_one_message_even_with_many_games(monkeypatch: pytest.Mon
         )
     assert len(seen) == 1
     body = json.loads(seen[0].content)
-    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
-    assert "PHI @ BOS" not in body["content"]
+    text = body["content"]
     assert body["embeds"] == []
+    assert text.startswith("NBA Slate 2024-11-20 | No +EV bets found.\n\n")
+    assert text.count("PHI@BOS: 109.0 - 115.5 | Total 224.5 |") == 11
+    assert "Jayson Tatum" not in text
+    assert "22.4" not in text
+    assert "PHI @ BOS" not in text
+    assert len(text) <= 2000
 
 
 def test_chart_files_are_not_uploaded_with_the_slate(
@@ -666,9 +708,15 @@ def test_chart_files_are_not_uploaded_with_the_slate(
     assert b'name="files[' not in request.content
     assert b"slate_projections.png" not in request.content
     body = json.loads(request.content)
-    assert body["content"] == "NBA Slate 2024-11-20 | No +EV bets found."
-    assert "PHI" not in body["content"]
+    assert body["embeds"] == []
+    assert body["content"] == "\n\n".join(
+        (
+            "NBA Slate 2024-11-20 | No +EV bets found.",
+            "PHI@BOS: 109.0 - 115.5 | Total 224.5 | Spread BOS -6.5 | BOS 62.0% vs PHI 35.0%",
+        )
+    )
     assert "22.4" not in body["content"]
+    assert "Jayson Tatum" not in body["content"]
 
 
 def _measure(embeds: list[dict]) -> int:

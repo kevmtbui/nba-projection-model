@@ -12,7 +12,7 @@ import httpx
 from src.config import REPORTS_DIR
 from src.markets import load_snapshot, normalize
 from src.pipeline.boxscore import format_player_box_scores
-from src.pipeline.discord import extra_picks_webhook, post_report, post_slip
+from src.pipeline.discord import extra_picks_webhook, post_picks, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
 from src.pipeline.runner import run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
@@ -117,17 +117,18 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
                 priced.slip,
                 url=args.discord_url,
                 client=client,
+                simulations=priced.simulations,
                 slate=priced.slate,
                 pairs=priced.pairs,
             )
             picks_url = extra_picks_webhook(args.discord_url)
             if picks_url:
-                post_slip(
+                post_picks(
                     priced.slip,
                     url=picks_url,
                     client=client,
-                    slate=priced.slate,
                     pairs=priced.pairs,
+                    simulations=priced.simulations,
                 )
         return 0
 

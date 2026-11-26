@@ -2,16 +2,16 @@
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
-The slate post is one message: a header and one line per bet, sorted by EV.
-An empty slip is a single sentence. Player box scores stay on the CLI, and
+``DISCORD_WEBHOOK_URL`` gets one plain-text message: the condensed slip, then
+one simulated score line per game. Player box scores stay on the CLI, and
 chart PNGs stay on disk. HTTP 429 waits ``retry_after`` seconds, then tries
-again. The message text stays inside 2,000 characters, or one embed
-description of 4,096 when a long slip needs the extra room.
+again. The message stays inside 2,000 characters.
 
-``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the same
-compact slip there only when that URL is set and differs from
-``DISCORD_WEBHOOK_URL``. ``grade`` and ``report`` stay on the tracking
-route. The member card still pages at 20 bets under Discord's 25-field cap.
+``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the
+unit-sized member card there only when that URL is set, differs from
+``DISCORD_WEBHOOK_URL``, and the slip has at least one bet. ``grade`` and
+``report`` stay on the tracking route. That card pages at 20 bets under
+Discord's 25-field cap.
 """
 
 from __future__ import annotations
@@ -139,14 +139,14 @@ def post_slip(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST one compact slip. Charts and box scores are not uploaded.
+    """POST the private slip plus one score line per simulated game.
 
-    ``files`` and ``simulations`` are accepted so callers can keep passing
-    them. The body is ``{"content": text, "embeds": []}`` with no
-    attachments. Text longer than 2,000 characters keeps whole bet lines.
+    ``files`` is accepted and ignored, so chart PNGs are never uploaded.
+    The body is ``{"content": text, "embeds": []}``. Text longer than
+    2,000 characters keeps whole lines and drops the tail.
     """
-    del files, simulations
-    text = _slate_message(slip, pairs=pairs, slate=slate)
+    del files
+    text = _model_message(slip, pairs=pairs, slate=slate, simulations=simulations)
     payload = _content_payload(text)
     target, headers = _route(url)
     owns = client is None
@@ -307,6 +307,46 @@ def post_embeds(
     finally:
         if owns:
             http.close()
+
+
+def _model_message(
+    slip: BetSlip,
+    *,
+    pairs: Sequence[MarketPair] = (),
+    slate: MatchupSlate | None = None,
+    simulations: SlateSimulation | None = None,
+) -> str:
+    """Condensed slip, then one score line per game. No player box scores."""
+    slip_text = _slate_message(slip, pairs=pairs, slate=slate)
+    games = _simulation_block(simulations, pairs, slate)
+    if not games:
+        return slip_text
+    return f"{slip_text}\n\n{games}"
+
+
+def _simulation_block(
+    simulations: SlateSimulation | None,
+    pairs: Sequence[MarketPair],
+    slate: MatchupSlate | None,
+) -> str:
+    if simulations is None or not simulations.games:
+        return ""
+    matchups = _slate_matchups(pairs, slate)
+    lines: list[str] = []
+    for game_id in sorted(simulations.games):
+        key = _game_key(game_id) or game_id
+        away, home = matchups.get(key, ("AWY", "HME"))
+        lines.append(_game_line(simulations.games[game_id], away, home))
+    return "\n".join(lines)
+
+
+def _game_line(game: GameSimulation, away: str, home: str) -> str:
+    spread = _signed_number(game.margin.fair_home_spread)
+    return (
+        f"{away}@{home}: {game.away_total.mean:.1f} - {game.home_total.mean:.1f} | "
+        f"Total {game.total.mean:.1f} | Spread {home} {spread} | "
+        f"{home} {game.margin.home_win_prob:.1%} vs {away} {game.margin.away_win_prob:.1%}"
+    )
 
 
 def _slate_message(
