@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 from datetime import date, datetime
 from pathlib import Path
@@ -199,18 +200,16 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     assert code == 0
     assert [str(request.url) for request in seen] == [WEBHOOK, PICKS]
     private, public = seen
-    assert private.headers["content-type"].startswith("application/json")
-    assert b"NBA Slate 2024-11-20" in private.content
-    assert b"$10,000.00" not in private.content
-    assert b"slate_projections.png" not in private.content
-    assert b"\x89PNG" not in private.content
-    assert public.headers["content-type"].startswith("application/json")
-    assert "NBA Model Picks — 2024-11-20".encode() in public.content
-    assert b"1u = 1% bankroll" in public.content
-    assert b"$" not in public.content
-    assert b"10,000" not in public.content
-    assert b"\x89PNG" not in public.content
-    assert b"slate_projections.png" not in public.content
+    assert private.content == public.content
+    for request in (private, public):
+        assert request.headers["content-type"].startswith("application/json")
+        assert b"\x89PNG" not in request.content
+        assert b"slate_projections.png" not in request.content
+        assert b"slate_edges.png" not in request.content
+        body = json.loads(request.content)
+        assert body["embeds"] == []
+        assert body["content"].startswith("NBA Slate 2024-11-20")
+        assert "NBA Model Picks" not in body["content"]
 
     monkeypatch.delenv("DISCORD_PICKS_WEBHOOK_URL")
     seen.clear()

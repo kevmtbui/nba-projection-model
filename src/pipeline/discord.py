@@ -8,11 +8,10 @@ chart PNGs stay on disk. HTTP 429 waits ``retry_after`` seconds, then tries
 again. The message text stays inside 2,000 characters, or one embed
 description of 4,096 when a long slip needs the extra room.
 
-``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts a second,
-unit-sized card there when the slip has at least one bet. An empty slip
-does not call that webhook. ``grade`` and ``report`` stay on the tracking
-route. That card pages at 20 bets so it stays under Discord's 25-field cap,
-and a message still stops at 10 embeds and 6,000 characters.
+``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the same
+compact slip there only when that URL is set and differs from
+``DISCORD_WEBHOOK_URL``. ``grade`` and ``report`` stay on the tracking
+route. The member card still pages at 20 bets under Discord's 25-field cap.
 """
 
 from __future__ import annotations
@@ -143,16 +142,12 @@ def post_slip(
     """POST one compact slip. Charts and box scores are not uploaded.
 
     ``files`` and ``simulations`` are accepted so callers can keep passing
-    them. The webhook body is JSON, with no attachments. A slip that fits
-    in 2,000 characters is message content. A longer slip is one embed
-    description, still a single request.
+    them. The body is ``{"content": text, "embeds": []}`` with no
+    attachments. Text longer than 2,000 characters keeps whole bet lines.
     """
     del files, simulations
     text = _slate_message(slip, pairs=pairs, slate=slate)
-    if len(text) <= _MAX_CONTENT:
-        payload: dict[str, Any] = {"content": text}
-    else:
-        payload = {"embeds": [{"description": _clip(text, 4096), "color": _COLOR}]}
+    payload = _content_payload(text)
     target, headers = _route(url)
     owns = client is None
     http = client if client is not None else httpx.Client(timeout=10.0)
@@ -177,6 +172,35 @@ def picks_webhook() -> str | None:
     """Public picks webhook, or None when that channel is not configured."""
     value = os.environ.get(PICKS_WEBHOOK_ENV, "").strip()
     return value or None
+
+
+def extra_picks_webhook(main_url: str | None = None) -> str | None:
+    """Picks URL when it is set and is not the main webhook.
+
+    An unset picks URL, or one that matches ``main_url`` or
+    ``DISCORD_WEBHOOK_URL``, returns None so the slate is posted once.
+    """
+    picks = picks_webhook()
+    if not picks:
+        return None
+    main = _normalize_webhook(main_url) or _normalize_webhook(os.environ.get(WEBHOOK_ENV))
+    if main and _normalize_webhook(picks) == main:
+        return None
+    return picks
+
+
+def _normalize_webhook(url: str | None) -> str:
+    return (url or "").strip().rstrip("/")
+
+
+def _content_payload(text: str) -> dict[str, Any]:
+    """Plain-text Discord body. Embeds and file attachments stay empty."""
+    if len(text) > _MAX_CONTENT:
+        clipped = text[:_MAX_CONTENT]
+        if "\n" in clipped:
+            clipped = clipped.rsplit("\n", 1)[0]
+        text = clipped
+    return {"content": text, "embeds": []}
 
 
 def picks_embeds(
@@ -345,7 +369,7 @@ def _game_key(game_id: str | None) -> str | None:
 def _bet_line(bet: BetRecommendation, teams: tuple[str, str]) -> str:
     away, home = teams
     return (
-        f"• {away}@{home} | {_market_label(bet, away, home)} @ {bet.decimal_odds:.2f} "
+        f"- {away}@{home} | {_market_label(bet, away, home)} @ {bet.decimal_odds:.2f} "
         f"({_book_name(bet.book)}) | {_compact_dollars(bet.stake_amount)} "
         f"({_compact_pct(bet.stake_pct)}) | EV {_compact_pct(bet.ev, signed=True)} | "
         f"Edge {_compact_pct(bet.edge, signed=True)}"

@@ -40,7 +40,9 @@ class SlateRun:
     """Sized slip and the edge book it was cut from. Stakes are not resized later.
 
     ``simulations``, ``slate``, and ``pairs`` are the same objects the slip was
-    priced from. Box scores and charts read them and do not redraw the slate.
+    priced from. The CLI prints box scores from them. This result does not
+    render charts or post to Discord; ``--charts`` only writes PNGs under the
+    reports directory.
     """
 
     slip: BetSlip
