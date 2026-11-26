@@ -16,12 +16,167 @@ def test_opposite_sides_are_not_increased():
     home = make_edge(GAME, book="fanduel", market=MarketKey.h2h, side=Side.home)
     away = make_edge(GAME, book="draftkings", market=MarketKey.h2h, side=Side.away)
     solo_home = size_edge(home, bankroll=10_000)
-    solo_away = size_edge(away, bankroll=10_000)
     slip = size_book(make_book([home, away]), bankroll=10_000)
-    by_book = {bet.book: bet for bet in slip.bets}
-    assert by_book["fanduel"].stake_pct == pytest.approx(solo_home.stake_pct, abs=1e-12)
-    assert by_book["draftkings"].stake_pct == pytest.approx(solo_away.stake_pct, abs=1e-12)
-    assert slip.games[0].exposure.value == "penalty"
+    assert len(slip.bets) == 1
+    assert slip.bets[0].side is Side.home
+    assert slip.bets[0].stake_pct == pytest.approx(solo_home.stake_pct, abs=1e-12)
+    assert slip.games[0].n_bets == 1
+
+
+def test_best_price_and_per_game_cap_keep_two_bets():
+    game = "0022400340"
+    shared = dict(p_win=0.55, p_loss=0.45, p_fair=0.55)
+    short = make_edge(
+        game,
+        book="betmgm",
+        market=MarketKey.spreads,
+        side=Side.home,
+        line=-3.5,
+        decimal_odds=1.91,
+        **shared,
+    )
+    priced = make_edge(
+        game,
+        book="fanduel",
+        market=MarketKey.spreads,
+        side=Side.home,
+        line=-3.5,
+        decimal_odds=2.05,
+        **shared,
+    )
+    money = make_edge(
+        game,
+        book="draftkings",
+        market=MarketKey.h2h,
+        side=Side.home,
+        decimal_odds=1.95,
+        **shared,
+    )
+    total = make_edge(
+        game,
+        book="betrivers",
+        market=MarketKey.totals,
+        side=Side.over,
+        line=224.5,
+        decimal_odds=1.95,
+        **shared,
+    )
+    prop = make_edge(
+        game,
+        book="caesars",
+        market=MarketKey.player_points,
+        side=Side.over,
+        line=24.5,
+        subject="Cade Cunningham",
+        decimal_odds=2.10,
+        **shared,
+    )
+    slip = size_book(make_book([short, priced, money, total, prop]), bankroll=10_000)
+    assert len(slip.bets) == 2
+    by_market = {bet.market: bet for bet in slip.bets}
+    assert set(by_market) == {MarketKey.player_points, MarketKey.spreads}
+    assert by_market[MarketKey.spreads].book == "fanduel"
+    assert by_market[MarketKey.spreads].decimal_odds == pytest.approx(2.05)
+
+
+def test_one_total_and_one_side_line_per_game():
+    game = "0022400400"
+    other = "0022400401"
+    over_short = make_edge(
+        game,
+        book="fanduel",
+        market=MarketKey.totals,
+        side=Side.over,
+        line=218.5,
+        decimal_odds=1.95,
+        p_win=0.54,
+        p_loss=0.46,
+        p_fair=0.50,
+    )
+    over_long = make_edge(
+        game,
+        book="draftkings",
+        market=MarketKey.totals,
+        side=Side.over,
+        line=219.5,
+        decimal_odds=2.05,
+        p_win=0.56,
+        p_loss=0.44,
+        p_fair=0.50,
+    )
+    spread_chalk = make_edge(
+        game,
+        book="betmgm",
+        market=MarketKey.spreads,
+        side=Side.home,
+        line=-1.5,
+        decimal_odds=1.91,
+        p_win=0.55,
+        p_loss=0.45,
+        p_fair=0.50,
+    )
+    spread_dog = make_edge(
+        game,
+        book="betrivers",
+        market=MarketKey.spreads,
+        side=Side.home,
+        line=0.5,
+        decimal_odds=2.10,
+        p_win=0.60,
+        p_loss=0.40,
+        p_fair=0.50,
+    )
+    money = make_edge(
+        game,
+        book="caesars",
+        market=MarketKey.h2h,
+        side=Side.home,
+        decimal_odds=1.80,
+        p_win=0.58,
+        p_loss=0.42,
+        p_fair=0.50,
+    )
+    prop = make_edge(
+        game,
+        book="fanduel",
+        market=MarketKey.player_points,
+        side=Side.over,
+        line=22.5,
+        subject="Lead Guard",
+        decimal_odds=1.90,
+        p_win=0.55,
+        p_loss=0.45,
+        p_fair=0.50,
+    )
+    other_total = make_edge(
+        other,
+        book="fanduel",
+        market=MarketKey.totals,
+        side=Side.under,
+        line=230.5,
+        decimal_odds=1.95,
+        p_win=0.56,
+        p_loss=0.44,
+        p_fair=0.50,
+    )
+    slip = size_book(
+        make_book([over_short, over_long, spread_chalk, spread_dog, money, prop, other_total]),
+        bankroll=10_000,
+        config=SizingConfig(bankroll=10_000, max_bets_per_game=None),
+    )
+    by_game: dict[str, list] = {}
+    for bet in slip.bets:
+        by_game.setdefault(bet.game_id, []).append(bet)
+    featured = by_game[game]
+    totals = [bet for bet in featured if bet.market is MarketKey.totals]
+    sides = [bet for bet in featured if bet.market in {MarketKey.spreads, MarketKey.h2h}]
+    assert len(totals) == 1
+    assert totals[0].line == pytest.approx(219.5)
+    assert len(sides) == 1
+    assert sides[0].market is MarketKey.spreads
+    assert sides[0].line == pytest.approx(0.5)
+    assert any(bet.market is MarketKey.player_points for bet in featured)
+    assert len([bet for bet in by_game[other] if bet.market is MarketKey.totals]) == 1
 
 
 def test_half_unit_rounds_away_from_zero():
@@ -72,6 +227,7 @@ def test_settled_legs_share_one_monte_carlo_budget():
     slip = size_book(
         make_book([spread, total, team, player]),
         bankroll=10_000,
+        config=SizingConfig(bankroll=10_000, max_bets_per_game=None),
         draws={game_id: draws},
         teams={game_id: ("Home Team", "Away Team")},
     )

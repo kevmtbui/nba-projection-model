@@ -17,7 +17,10 @@ from src.markets.config import (
     AGGREGATION,
     DEVIG_METHOD,
     EV_THRESHOLD,
+    EDGE_BLEND_SPAN,
     LINE_ATOL,
+    MARKET_BLEND,
+    SHARP_WEIGHTS,
     STAT_BY_MARKET,
 )
 from src.markets.devig import DevigError, consensus, devig
@@ -25,6 +28,7 @@ from src.markets.schema import (
     Aggregation,
     BookOutcome,
     DevigMethod,
+    FairBook,
     Edge,
     EdgeBook,
     MarketKey,
@@ -97,6 +101,33 @@ def expected_value(p_win: float, p_loss: float, decimal_odds: float) -> float:
     return p_win * (decimal_odds - 1.0) - p_loss
 
 
+def blend_toward_market(
+    p_win: float,
+    p_push: float,
+    p_loss: float,
+    p_fair: float,
+    blend: float,
+) -> tuple[float, float, float]:
+    """Shrink the no-push win probability toward the sharp fair price.
+
+    ``blend`` is the weight on ``p_fair`` once the raw edge reaches
+    ``EDGE_BLEND_SPAN``. A smaller gap uses that fraction of the weight, so
+    a 40-point edge is cut to a few points and a 7-point edge is only nudged.
+    The push rate stays put.
+    """
+    weight = min(max(float(blend), 0.0), 1.0)
+    if weight <= 0.0 or p_push >= 1.0:
+        return p_win, p_push, p_loss
+    conditional = p_win / (1.0 - p_push)
+    gap = abs(conditional - float(p_fair))
+    span = EDGE_BLEND_SPAN if EDGE_BLEND_SPAN > 0.0 else 1.0
+    applied = weight * min(gap / span, 1.0)
+    shrunk = (1.0 - applied) * conditional + applied * float(p_fair)
+    shrunk = min(max(shrunk, 0.0), 1.0)
+    live = 1.0 - p_push
+    return shrunk * live, p_push, (1.0 - shrunk) * live
+
+
 def model_edge(p_win: float, p_push: float, p_fair: float) -> float | None:
     """No-push win probability minus the consensus fair price."""
     if p_push >= 1.0:
@@ -118,12 +149,15 @@ def filter_edges(
     threshold: float = EV_THRESHOLD,
     books: Collection[str] | None = None,
     target_date: date | None = None,
+    market_blend: float = MARKET_BLEND,
 ) -> EdgeBook:
     """Keep offers with EV strictly above ``threshold``.
 
-    Every book in a market enters the consensus. ``books`` limits the offers
-    that are returned, so an offshore sharp price can set ``p_fair`` without
-    being emitted.
+    Sharp books set ``p_fair``. A pair none of them quoted is de-vigged from
+    the books that did, so a retail-only market is not dropped. ``books``
+    limits the offers that are returned, so an offshore sharp price can set
+    ``p_fair`` without being emitted. ``market_blend`` shrinks the model
+    win probability toward that fair price before EV is computed.
     """
     chosen = DevigMethod(method)
     sims, slate_date = _simulations(simulations)
@@ -146,9 +180,99 @@ def filter_edges(
                 weights,
                 threshold,
                 allowed,
+                market_blend,
             )
         )
     return EdgeBook(target_date=target_date, edges=edges, threshold=threshold, method=chosen)
+
+
+def narrow_edges(
+    edges: Sequence[Edge],
+    *,
+    max_per_game: int | None = 2,
+) -> list[Edge]:
+    """One price per contract, then the bets that belong on the card.
+
+    Identical ``(game_id, market, side, line, subject)`` offers keep the best
+    decimal odds. A team that is priced on both the moneyline and the spread
+    keeps the higher-EV market. ``max_per_game`` then keeps that many bets,
+    highest EV first. ``None`` leaves every remaining contract.
+    """
+    priced = _best_price(list(edges))
+    chosen = _prefer_side_market(priced)
+    if max_per_game is None:
+        return chosen
+    return _cap_per_game(chosen, max_per_game)
+
+
+def _best_price(edges: Sequence[Edge]) -> list[Edge]:
+    best: dict[tuple[str, MarketKey, Side, float | None, str | None], Edge] = {}
+    for edge in edges:
+        key = _contract(edge)
+        current = best.get(key)
+        if current is None or _better_price(edge, current):
+            best[key] = edge
+    return list(best.values())
+
+
+def _contract(
+    edge: Edge,
+) -> tuple[str, MarketKey, Side, float | None, str | None]:
+    line = None if edge.line is None else round(float(edge.line), 6)
+    subject = None if edge.subject is None else edge.subject.casefold()
+    return (edge.game_id, edge.market, edge.side, line, subject)
+
+
+def _better_price(candidate: Edge, incumbent: Edge) -> bool:
+    if candidate.decimal_odds > incumbent.decimal_odds + 1e-9:
+        return True
+    if incumbent.decimal_odds > candidate.decimal_odds + 1e-9:
+        return False
+    if candidate.ev > incumbent.ev + 1e-12:
+        return True
+    if incumbent.ev > candidate.ev + 1e-12:
+        return False
+    return candidate.book.casefold() < incumbent.book.casefold()
+
+
+def _prefer_side_market(edges: Sequence[Edge]) -> list[Edge]:
+    """Drop the moneyline when the spread is the better bet on that team.
+
+    Alternate spread lines stay. A side quoted on only one of the two markets
+    is unchanged.
+    """
+    sides: dict[tuple[str, Side], list[Edge]] = {}
+    rest: list[Edge] = []
+    for edge in edges:
+        if edge.market in {MarketKey.h2h, MarketKey.spreads}:
+            sides.setdefault((edge.game_id, edge.side), []).append(edge)
+        else:
+            rest.append(edge)
+    kept = list(rest)
+    for group in sides.values():
+        moneylines = [edge for edge in group if edge.market is MarketKey.h2h]
+        spreads = [edge for edge in group if edge.market is MarketKey.spreads]
+        if not moneylines or not spreads:
+            kept.extend(group)
+            continue
+        best_money = max(moneylines, key=lambda edge: (edge.ev, edge.decimal_odds))
+        best_spread = max(spreads, key=lambda edge: (edge.ev, edge.decimal_odds))
+        if (best_spread.ev, best_spread.decimal_odds) >= (best_money.ev, best_money.decimal_odds):
+            kept.extend(spreads)
+        else:
+            kept.append(best_money)
+    return kept
+
+
+def _cap_per_game(edges: Sequence[Edge], limit: int) -> list[Edge]:
+    grouped: dict[str, list[Edge]] = {}
+    for edge in edges:
+        grouped.setdefault(edge.game_id, []).append(edge)
+    kept: list[Edge] = []
+    for group in grouped.values():
+        ranked = sorted(group, key=lambda edge: (edge.ev, edge.decimal_odds), reverse=True)
+        kept.extend(ranked[:limit])
+    return kept
 
 
 def _price_group(
@@ -160,6 +284,7 @@ def _price_group(
     weights: Mapping[str, float] | None,
     threshold: float,
     allowed: set[str] | None,
+    market_blend: float,
 ) -> list[Edge]:
     unique: dict[str, MarketPair] = {}
     for pair in grouped:
@@ -178,7 +303,11 @@ def _price_group(
     if not fair_books:
         return []
     try:
-        fair = consensus(fair_books, aggregation=aggregation, weights=weights)
+        fair = consensus(
+            fair_books,
+            aggregation=aggregation,
+            weights=_consensus_weights(fair_books, weights),
+        )
     except DevigError:
         return []
     game_draws = draw_map.get(game_id)
@@ -192,8 +321,15 @@ def _price_group(
             priced = outcome_probabilities(simulation, pair, outcome, draws=game_draws)
             if priced is None:
                 continue
-            edge = model_edge(priced.p_win, priced.p_push, fair.p_fair[index])
-            ev = expected_value(priced.p_win, priced.p_loss, outcome.decimal)
+            p_win, p_push, p_loss = blend_toward_market(
+                priced.p_win,
+                priced.p_push,
+                priced.p_loss,
+                fair.p_fair[index],
+                market_blend,
+            )
+            edge = model_edge(p_win, p_push, fair.p_fair[index])
+            ev = expected_value(p_win, p_loss, outcome.decimal)
             if edge is None or not math.isfinite(ev) or ev <= threshold:
                 continue
             edges.append(
@@ -207,9 +343,9 @@ def _price_group(
                     decimal_odds=outcome.decimal,
                     p_raw=outcome.p_raw,
                     p_fair=fair.p_fair[index],
-                    p_win=priced.p_win,
-                    p_push=priced.p_push,
-                    p_loss=priced.p_loss,
+                    p_win=p_win,
+                    p_push=p_push,
+                    p_loss=p_loss,
                     ev=ev,
                     edge=edge,
                     method=method,
@@ -217,6 +353,21 @@ def _price_group(
                 )
             )
     return edges
+
+
+def _consensus_weights(
+    fair_books: Sequence[FairBook],
+    weights: Mapping[str, float] | None,
+) -> Mapping[str, float] | None:
+    """Sharp weights when one of those books quoted the pair.
+
+    A pair that only has retail books (DraftKings, FanDuel, BetMGM, BetRivers)
+    is de-vigged from those books at equal weight. The market is not dropped.
+    """
+    active = SHARP_WEIGHTS if weights is None else weights
+    if any(float(active.get(book.book, 0.0)) > 0.0 for book in fair_books):
+        return weights
+    return {book.book: 1.0 for book in fair_books}
 
 
 def _moneyline(margin: MarginDistribution, side: Side) -> OutcomeProbability:

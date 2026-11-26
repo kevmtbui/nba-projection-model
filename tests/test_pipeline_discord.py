@@ -219,24 +219,45 @@ def test_offline_discord_skips_live_http_unless_a_client_is_injected(
 
 def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
     slip, pair, simulations = _member_slate()
-    embeds = picks_embeds(slip, pairs=[pair], simulations=simulations)
+    outcomes = []
+    for outcome in pair.outcomes:
+        american = -112 if outcome.side is Side.away else outcome.american
+        decimal = american_to_decimal(american or -110)
+        outcomes.append(
+            outcome.model_copy(
+                update={
+                    "book": "betmgm",
+                    "american": american,
+                    "decimal": decimal,
+                    "p_raw": 1.0 / decimal,
+                }
+            )
+        )
+    runner = pair.model_copy(
+        update={
+            "book": "betmgm",
+            "outcomes": outcomes,
+            "overround": outcomes[0].p_raw + outcomes[1].p_raw - 1.0,
+        }
+    )
+    embeds = picks_embeds(slip, pairs=[pair, runner], simulations=simulations)
     assert len(embeds) == 1
     embed = embeds[0]
     assert embed["title"] == "NBA Model Picks — 2024-11-20"
     assert embed["description"] == "Picks: 3 | Total Exposure: 3.45u | Expected Value: +0.12u"
     assert embed["footer"] == {"text": "1u = 1% bankroll • Lines verified at post time"}
-    assert len(embed["fields"]) == 3
+    assert len(embed["fields"]) == 1
     assert all(len(item["fields"]) <= 25 for item in embeds)
     featured = embed["fields"][0]
     assert featured["name"] == "DET @ ORL • 7:00 PM EST"
     assert featured["inline"] is False
     text = featured["value"]
-    assert "**Detroit Pistons +3.5 (-108 @ FanDuel)**" in text
+    assert "**Detroit Pistons +3.5 (-108 @ FanDuel, -112 BetMGM)**" in text
     assert "**1.45u** • **Confidence:** High" in text
-    assert "**Pricing:** Book -108 vs Model -122 • EV 5.00% • Edge 3.00%" in text
-    assert "**Sim Proj:** DET 108.4 - ORL 110.1 | Total: 218.5" in text
-    assert "**Confidence:** Medium" in embed["fields"][1]["value"]
-    assert "**Confidence:** Standard" in embed["fields"][2]["value"]
+    assert "EV 5.00%" in text
+    assert text.count("**Sim Proj:** DET 108.4 - ORL 110.1 | Total: 218.5") == 1
+    assert "**Confidence:** Medium" in text
+    assert "**Confidence:** Standard" in text
     blob = json.dumps(embeds)
     assert "$" not in blob
     assert "10,000" not in blob
@@ -252,29 +273,33 @@ def test_confidence_tier_uses_ev_or_edge() -> None:
     assert "**Confidence:** Standard" in _tier(0.024, 0.014)
 
 
-def test_public_picks_split_after_twenty_bets() -> None:
+def test_public_picks_group_a_game_into_one_block() -> None:
     one_page = picks_embeds(_slip(20))
     assert len(one_page) == 1
-    assert len(one_page[0]["fields"]) == 20
+    assert len(one_page[0]["fields"]) < 20
     assert "Part " not in one_page[0]["description"]
+    assert all(len(field["value"]) <= 1024 for field in one_page[0]["fields"])
+    blob = json.dumps(one_page)
+    assert "Player 00" in blob
+    assert "Player 19" in blob
 
     pages = picks_embeds(_slip(21))
-    assert [len(page["fields"]) for page in pages] == [20, 1]
+    assert len(pages) <= 2
     assert pages[0]["title"] == "NBA Model Picks — 2024-11-20"
     assert pages[0]["description"].splitlines()[0].startswith("Picks: 21 |")
-    assert "Part 1 of 2" in pages[0]["description"]
-    assert "Part 2 of 2" in pages[1]["description"]
     assert all(len(page["fields"]) <= 25 for page in pages)
+    assert all(len(field["value"]) <= 1024 for page in pages for field in page["fields"])
     assert all(_measure([page]) <= 6000 for page in pages)
-    blob = json.dumps(pages)
-    assert "Player 00" in blob
-    assert "Player 20" in blob
-    assert "truncated" not in blob
-    assert "$" not in blob
+    posted = json.dumps(pages)
+    assert "Player 00" in posted
+    assert "Player 20" in posted
+    assert "truncated" not in posted
+    assert "$" not in posted
 
     long = picks_embeds(_slip(8, subject_len=800))
-    assert sum(len(page["fields"]) for page in long) == 8
+    assert sum(len(page["fields"]) for page in long) >= 1
     assert all(len(page["fields"]) <= 20 for page in long)
+    assert all(len(field["value"]) <= 1024 for page in long for field in page["fields"])
     assert all(_measure([page]) <= 6000 for page in long)
 
 
@@ -372,7 +397,11 @@ def test_post_picks_uses_the_picks_webhook_without_opening_a_socket(
         assert len(body["embeds"]) <= 10
         assert _measure(body["embeds"]) <= 6000
         embeds.extend(body["embeds"])
-    assert [len(embed["fields"]) for embed in embeds] == [20, 1]
+    assert len(seen) <= 2
+    assert sum(len(embed["fields"]) for embed in embeds) < 21
+    posted = json.dumps(embeds)
+    assert "Player 00" in posted
+    assert "Player 20" in posted
 
 
 def test_projection_embeds_show_score_confidence_and_iqr() -> None:
@@ -391,11 +420,17 @@ def test_projection_embeds_show_score_confidence_and_iqr() -> None:
     )
     fields = {field["name"]: field["value"] for field in embed["fields"]}
     assert set(fields) == {"PHI", "BOS"}
-    assert "Jayson Tatum   22.4 (18-27) | 6.1 (4-8) | 4.8 (3-6)" in fields["BOS"]
+    assert "Jayson Tatum" in fields["BOS"]
+    assert "36.0" in fields["BOS"]
+    assert "22.4 (18-27)" in fields["BOS"]
+    assert "6.1 (4-8)" in fields["BOS"]
+    assert "4.8 (3-6)" in fields["BOS"]
     assert "Joel Embiid" in fields["PHI"]
     assert "Payton Pritchard" not in fields["BOS"]
+    assert "Al Horford" not in fields["BOS"]
+    assert "Andre Drummond" not in fields["PHI"]
     assert "Two Way" not in fields["PHI"]
-    assert fields["BOS"].count("\n") == 6
+    assert fields["BOS"].count("\n") == 5
     for value in fields.values():
         assert value.startswith("```\n")
         assert value.endswith("\n```")

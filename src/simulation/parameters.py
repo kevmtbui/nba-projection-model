@@ -20,15 +20,25 @@ from src.simulation.config import (
     B2B_EDGE,
     FG_PCT_MAX,
     FG_PCT_MIN,
+    FORM_PRIOR_GAMES,
     FTR_MULTIPLIER_MAX,
     FTR_MULTIPLIER_MIN,
+    LEAGUE_FT_PCT,
+    LEAGUE_OREB,
+    LEAGUE_PACE,
+    LEAGUE_THREE_PAR,
     MILES_PER_1000,
     PACE_MAX,
     PACE_MIN,
     PACE_SIGMA_MIN,
+    PACE_SIGMA_PRIOR,
     PM_SPLIT,
     PPP_MAX,
     PPP_MIN,
+    RATING_PRIOR_GAMES,
+    HCA_MAX_PER_100,
+    HCA_MIN_PER_100,
+    HCA_PRIOR_PER_100,
     REST_PER_DAY,
     SHRINKAGE_STRENGTH,
     THREE_IN_FOUR_EDGE,
@@ -39,6 +49,15 @@ from src.simulation.config import (
     TZ_EDGE,
 )
 from src.simulation.priors import LeagueBaseline, cap_rotation, empty_players, fallback_baseline
+
+# A real NBA game pace sits near 98–100. Estimates outside this band are a
+# broken clock (zero-duration possessions), not a fast or slow team.
+_PACE_TRUST_LO = 70.0
+_PACE_TRUST_HI = 130.0
+# Modern team floors. A sample below these is missing makes, threes, or boards.
+_FT_PCT_FLOOR = 0.65
+_OREB_FLOOR = 0.15
+_THREE_PAR_FLOOR = 0.25
 
 PLAYER_DTYPE = np.dtype(
     [
@@ -52,6 +71,7 @@ PLAYER_DTYPE = np.dtype(
         ("fg3m_per_min", np.float64),
         ("fouls_per_min", np.float64),
         ("is_starter", np.bool_),
+        ("ts_factor", np.float64),
     ]
 )
 
@@ -173,6 +193,24 @@ def structural_ppp(
     return float(min(max(pts_per_s / poss_per_s, PPP_MIN), PPP_MAX))
 
 
+def ensure_home_court(matchup: MatchupVector) -> MatchupVector:
+    """Keep home court inside the standard NBA band.
+
+    A missing sample becomes ``+2.75`` points per 100. A computed edge below
+    ``+2.5`` or above ``+3.0`` is pulled back onto that band so a thin or
+    broken possession history cannot erase home court or double it.
+    """
+    raw = _finite(matchup.context.hca_pts_per_100)
+    if raw is None:
+        hca = HCA_PRIOR_PER_100
+    else:
+        hca = min(max(raw, HCA_MIN_PER_100), HCA_MAX_PER_100)
+    if raw is not None and abs(raw - hca) <= 1e-12:
+        return matchup
+    context = matchup.context.model_copy(update={"hca_pts_per_100": hca})
+    return matchup.model_copy(update={"context": context})
+
+
 def context_edge_per_100(context: ContextBlock) -> float:
     """Home minus away, points per 100. A null flag or rate contributes 0."""
     edge = _zero(context.hca_pts_per_100) + _zero(context.crew_home_bias)
@@ -231,11 +269,20 @@ def _side_rates(offense: TeamSide, defense: TeamSide, baseline: LeagueBaseline) 
         offense.season_games,
         defense.season_games,
     )
+    # A feed that drops made free throws, threes, or offensive rebounds
+    # reports rates no NBA team posts. Put the league identity back before PPP.
+    if ft_pct < _FT_PCT_FLOOR:
+        ft_pct = LEAGUE_FT_PCT
+    if oreb_pct < _OREB_FLOOR:
+        oreb_pct = LEAGUE_OREB
+    if three_par < _THREE_PAR_FLOOR:
+        three_par = LEAGUE_THREE_PAR
     if _has_factor_sample(offense, defense):
         ppp = structural_ppp(efg, tov_pct, oreb_pct, ftr, ft_pct, three_par, baseline.fg3_pct)
     else:
         ppp = baseline.ppp
     ppp = _blend_buckets(ppp, offense, baseline)
+    ppp = _anchor_ppp(ppp, offense.season_games, baseline.ppp)
     return SideParameters(
         efg=efg,
         tov_pct=tov_pct,
@@ -250,17 +297,36 @@ def _side_rates(offense: TeamSide, defense: TeamSide, baseline: LeagueBaseline) 
 
 
 def _projected_efg(offense: TeamSide, defense: TeamSide, baseline: LeagueBaseline) -> float:
-    hats = [offense.efg_hat_pg, offense.efg_hat_sg, offense.efg_hat_wing, offense.efg_hat_big]
-    finite = [hat for hat in hats if _finite(hat) is not None]
-    if finite:
-        return sum(finite) / len(finite)
-    return _blended(
+    shrunk = _blended(
         offense.efg,
         defense.efg_allowed,
         baseline.efg,
         offense.season_games,
         defense.season_games,
     )
+    hats = [offense.efg_hat_pg, offense.efg_hat_sg, offense.efg_hat_wing, offense.efg_hat_big]
+    finite = [hat for hat in hats if _finite(hat) is not None]
+    if not finite:
+        return shrunk
+    hat = sum(finite) / len(finite)
+    games = max(int(offense.season_games), 0)
+    if games <= 0:
+        return hat
+    # The box rate is already shrunk once. Blend that rate with the positional
+    # hat by sample size. Shrinking the hat toward the league mean and then
+    # averaging again pulls a real offense back to the prior twice.
+    weight = float(FORM_PRIOR_GAMES)
+    return (games * float(hat) + weight * float(shrunk)) / (games + weight)
+
+
+def _anchor_ppp(ppp: float, season_games: int, prior: float) -> float:
+    """Pull a sampled offensive rating toward the league points-per-possession prior."""
+    games = max(int(season_games), 0)
+    if games <= 0:
+        return float(min(max(ppp, PPP_MIN), PPP_MAX))
+    weight = float(RATING_PRIOR_GAMES)
+    anchored = (games * float(ppp) + weight * float(prior)) / (games + weight)
+    return float(min(max(anchored, PPP_MIN), PPP_MAX))
 
 
 def _blended(
@@ -323,16 +389,15 @@ def _blend_buckets(ppp: float, offense: TeamSide, baseline: LeagueBaseline) -> f
 
 
 def _pace_mu(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
-    expected = _finite(matchup.pace.expected_pace)
-    if expected is None:
-        home = _finite(matchup.home.pace_shrunk)
-        away = _finite(matchup.away.pace_shrunk)
-        expected = baseline.pace if home is None or away is None else 0.5 * (home + away)
-    mu = expected + _zero(matchup.context.crew_pace_delta)
-    return float(min(max(mu, PACE_MIN), PACE_MAX))
+    raw = _raw_pace(matchup, baseline)
+    if _pace_broken(raw):
+        return LEAGUE_PACE
+    return float(min(max(raw, PACE_MIN), PACE_MAX))
 
 
 def _pace_sigma(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
+    if _pace_broken(_raw_pace(matchup, baseline)):
+        return PACE_SIGMA_PRIOR
     variances = [
         value
         for value in (_finite(matchup.home.pace_var_15), _finite(matchup.away.pace_var_15))
@@ -341,6 +406,20 @@ def _pace_sigma(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
     variance = baseline.pace_var if not variances else sum(variances) / len(variances)
     sigma = math.sqrt(variance) if variance > 0.0 else math.sqrt(baseline.pace_var)
     return max(sigma, PACE_SIGMA_MIN)
+
+
+def _raw_pace(matchup: MatchupVector, baseline: LeagueBaseline) -> float:
+    expected = _finite(matchup.pace.expected_pace)
+    if expected is None:
+        home = _finite(matchup.home.pace_shrunk)
+        away = _finite(matchup.away.pace_shrunk)
+        expected = baseline.pace if home is None or away is None else 0.5 * (home + away)
+    return expected + _zero(matchup.context.crew_pace_delta)
+
+
+def _pace_broken(raw: float) -> bool:
+    """True when the possession clock cannot be an NBA pace."""
+    return raw < _PACE_TRUST_LO or raw > _PACE_TRUST_HI
 
 
 def _crew_foul_rate(context: ContextBlock, baseline: LeagueBaseline) -> float:
@@ -380,11 +459,25 @@ def _player_array(
             float(row["fg3m_per_min"]),
             float(row["fouls_per_min"]),
             bool(row["is_starter"]),
+            _ts_factor(row),
         )
         for row in ordered.iter_rows(named=True)
     ]
     names = tuple(str(row["player_name"]) for row in ordered.iter_rows(named=True))
     return names, np.array(records, dtype=PLAYER_DTYPE)
+
+
+def _ts_factor(row: dict[str, object]) -> float:
+    value = row.get("ts_factor")
+    if value is None:
+        return 1.0
+    try:
+        factor = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(factor) or factor <= 0.0:
+        return 1.0
+    return factor
 
 
 def _replace_ortg(side: SideParameters, ortg: float) -> SideParameters:

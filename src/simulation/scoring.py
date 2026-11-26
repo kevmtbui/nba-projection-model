@@ -3,8 +3,10 @@
 One normal draw sets the game pace. Regulation possessions are that pace,
 split across four quarters. Home adds a fourth-quarter possession with
 probability 1/2. Points are negative binomial with mean ``poss * ortg / 100``
-and variance ``1.15 * mean``. A non-positive mean scores 0. Exact ties add
-overtime periods of ``pace * 300/2880`` possessions, at most four.
+and variance ``1.15 * mean``, then each quarter's residual is scaled toward
+that mean so game totals and spreads land on NBA spreads. A non-positive
+mean scores 0. Exact ties add overtime periods of ``pace * 300/2880``
+possessions, at most four.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from src.simulation.config import (
     PACE_MAX,
     PACE_MIN,
     SCORE_OVERDISPERSION,
+    SCORE_RESIDUAL_SCALE,
 )
 from src.simulation.parameters import GameParameters
 
@@ -166,8 +169,8 @@ def resolve_overtime(
             break
         periods[tied] += 1
         trip = possessions[tied]
-        home[tied] += overdispersed_points(rng, trip * ppp_home[tied])
-        away[tied] += overdispersed_points(rng, trip * ppp_away[tied])
+        home[tied] += _dispersed_points(rng, trip * ppp_home[tied])
+        away[tied] += _dispersed_points(rng, trip * ppp_away[tied])
         added[tied] += trip
     return home, away, added, periods
 
@@ -197,6 +200,16 @@ def _regulation_points(
         home_poss = quarter_poss[:, quarter]
         if quarter == 3:
             home_poss = home_poss + home_extra
-        home_pts[:, quarter] = overdispersed_points(rng, home_poss * ppp_home)
-        away_pts[:, quarter] = overdispersed_points(rng, quarter_poss[:, quarter] * ppp_away)
+        home_pts[:, quarter] = _dispersed_points(rng, home_poss * ppp_home)
+        away_pts[:, quarter] = _dispersed_points(rng, quarter_poss[:, quarter] * ppp_away)
     return home_pts, away_pts
+
+
+def _dispersed_points(rng: np.random.Generator, mean: np.ndarray) -> np.ndarray:
+    """Negative binomial draw, pulled toward ``mean`` by ``SCORE_RESIDUAL_SCALE``."""
+    draw = overdispersed_points(rng, mean).astype(np.float64)
+    center = np.asarray(mean, dtype=np.float64)
+    if SCORE_RESIDUAL_SCALE == 1.0:
+        return np.maximum(np.rint(draw), 0).astype(np.int64)
+    shrunk = center + (draw - center) * SCORE_RESIDUAL_SCALE
+    return np.maximum(np.rint(shrunk), 0).astype(np.int64)

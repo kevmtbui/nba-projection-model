@@ -2,8 +2,12 @@
 
 Latents are minutes, points, rebounds, assists, and 3PM. A league correlation
 plus one within-team factor sets the joint draw. Minutes are lognormal, then
-cut for blowouts and fouls. Counting stats are minute-and-usage shares of the
-team pool, rounded so each draw sums to that pool.
+cut for blowouts and fouls. Points follow a concave map of minutes times
+points per minute, with a true-shooting factor, a primary share cap, and a
+minute floor for the middle of the rotation. Threes follow minutes times
+made-threes per minute, so a scorer who does not shoot threes records none.
+Rebounds and assists follow minutes times each player's per-minute rate.
+Counts are rounded so each draw sums to that team pool.
 """
 
 from __future__ import annotations
@@ -25,6 +29,12 @@ from src.simulation.config import (
     LEAGUE_FG3_PCT,
     LEAGUE_FOUL_RATE,
     OT_SECONDS,
+    POINT_SHARE_CAP,
+    POINT_SHARE_EXPONENT,
+    ROTATION_FLOOR_RANK_END,
+    ROTATION_FLOOR_RANK_START,
+    ROTATION_MINUTE_FLOOR,
+    SECONDARY_POINT_SHARE_CAP,
     TEAM_FACTOR_CORR,
     foul_minute_scale,
 )
@@ -205,12 +215,12 @@ def _allocate_box(
     away = roster["team_id"] == params.away_team_id
     _assign_side(
         points, rebounds, assists, fg3m,
-        home, minutes, roster["usage"], latents,
+        home, minutes, roster, latents,
         *_pools(params.home, params.away, scoring.home_poss, scoring.away_poss, scoring.home_pts),
     )
     _assign_side(
         points, rebounds, assists, fg3m,
-        away, minutes, roster["usage"], latents,
+        away, minutes, roster, latents,
         *_pools(params.away, params.home, scoring.away_poss, scoring.home_poss, scoring.away_pts),
     )
     return points, rebounds, assists, fg3m
@@ -223,7 +233,7 @@ def _assign_side(
     fg3m: np.ndarray,
     mask: np.ndarray,
     minutes: np.ndarray,
-    usage: np.ndarray,
+    roster: np.ndarray,
     latents: np.ndarray,
     point_pool: np.ndarray,
     rebound_pool: np.ndarray,
@@ -232,21 +242,128 @@ def _assign_side(
 ) -> None:
     if not np.any(mask):
         return
-    points[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _POINTS)[:, mask], point_pool)
-    rebounds[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _REBOUNDS)[:, mask], rebound_pool)
-    assists[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _ASSISTS)[:, mask], assist_pool)
-    fg3m[:, mask] = largest_remainder(_share_weight(minutes, usage, latents, _FG3M)[:, mask], fg3_pool)
+    side_minutes = minutes[:, mask]
+    side_roster = roster[mask]
+    side_latents = latents[:, mask, :]
+    points[:, mask] = largest_remainder(
+        _scoring_weights(side_minutes, side_roster, side_latents),
+        point_pool,
+    )
+    rebounds[:, mask] = largest_remainder(
+        _share_weight(side_minutes, side_roster["reb_per_min"], side_latents, _REBOUNDS),
+        rebound_pool,
+    )
+    assists[:, mask] = largest_remainder(
+        _share_weight(side_minutes, side_roster["ast_per_min"], side_latents, _ASSISTS),
+        assist_pool,
+    )
+    fg3m[:, mask] = largest_remainder(
+        _share_weight(side_minutes, side_roster["fg3m_per_min"], side_latents, _FG3M),
+        fg3_pool,
+    )
+
+
+def three_make_weight(minutes: np.ndarray | float, fg3m_per_min: np.ndarray | float) -> np.ndarray | float:
+    """Threes track minutes times the make rate. A zero rate stays at zero."""
+    return np.maximum(minutes, 0.0) * np.maximum(fg3m_per_min, 0.0)
+
+
+def _scoring_weights(
+    minutes: np.ndarray,
+    roster: np.ndarray,
+    latents: np.ndarray,
+) -> np.ndarray:
+    """Compress ``minutes * pts_per_min`` and cap the resulting point shares.
+
+    True-shooting decay (``ts_factor``) scales the rate before the concave
+    map. Ranks 4 through 9 keep a floor proportional to minutes. The lead
+    option cannot clear 31% of the team total, and every other option is
+    held near 25%.
+    """
+    rate = np.maximum(roster["pts_per_min"], 0.0) * np.maximum(roster["ts_factor"], 0.0)
+    base = np.maximum(minutes, 0.0) * rate
+    shock = latents[:, :, _POINTS]
+    multiplier = np.exp(_STAT_LOG_SIGMA * shock - 0.5 * _STAT_LOG_SIGMA**2)
+    compressed = np.power(base, POINT_SHARE_EXPONENT) * multiplier
+    return _shape_scoring_weights(compressed, minutes)
+
+
+def _shape_scoring_weights(weights: np.ndarray, minutes: np.ndarray) -> np.ndarray:
+    n_sims, n_players = weights.shape
+    if n_players == 0 or n_sims == 0:
+        return weights
+    total = np.maximum(weights.sum(axis=1, keepdims=True), 1e-12)
+    shares = np.clip(weights, 0.0, None) / total
+    shares = _raise_rotation_floors(shares, minutes)
+    shares = _cap_point_shares(shares)
+    return shares * total
+
+
+def _raise_rotation_floors(shares: np.ndarray, minutes: np.ndarray) -> np.ndarray:
+    """Give rotation ranks 4–9 a point share tied to their minute share."""
+    n_sims, n_players = shares.shape
+    if n_players < ROTATION_FLOOR_RANK_START:
+        return shares
+    order = np.argsort(-np.maximum(minutes, 0.0), axis=1)
+    rank = np.empty_like(order)
+    rank[np.arange(n_sims)[:, None], order] = np.arange(n_players)
+    minute_total = np.maximum(minutes.sum(axis=1, keepdims=True), 1e-12)
+    minute_share = np.clip(minutes, 0.0, None) / minute_total
+    kept = (rank >= ROTATION_FLOOR_RANK_START - 1) & (rank <= ROTATION_FLOOR_RANK_END - 1)
+    floors = np.where(kept, ROTATION_MINUTE_FLOOR * minute_share, 0.0)
+    floor_sum = floors.sum(axis=1, keepdims=True)
+    over = floor_sum.ravel() > 0.45
+    floors[over] *= 0.45 / floor_sum[over]
+    short = np.clip(floors - shares, 0.0, None)
+    need = short.sum(axis=1, keepdims=True)
+    if not np.any(need > 1e-8):
+        return shares
+    shares = shares + short
+    surplus = np.clip(shares - floors, 0.0, None)
+    surplus_sum = surplus.sum(axis=1, keepdims=True)
+    take = np.zeros_like(shares)
+    funded = surplus_sum.ravel() > 1e-12
+    take[funded] = surplus[funded] / surplus_sum[funded] * need[funded]
+    shares = np.clip(shares - take, 0.0, None)
+    return shares / np.maximum(shares.sum(axis=1, keepdims=True), 1e-12)
+
+
+def _cap_point_shares(shares: np.ndarray) -> np.ndarray:
+    """Hard ceiling on the lead scorer and a lower ceiling on everyone else."""
+    n_sims, n_players = shares.shape
+    if n_players == 0:
+        return shares
+    primary = np.argmax(shares, axis=1)
+    caps = np.full_like(shares, SECONDARY_POINT_SHARE_CAP)
+    caps[np.arange(n_sims), primary] = POINT_SHARE_CAP
+    cap_sum = caps.sum(axis=1, keepdims=True)
+    short_roster = cap_sum.ravel() < 1.0 - 1e-9
+    caps[short_roster] = caps[short_roster] / cap_sum[short_roster]
+    for _step in range(n_players + 1):
+        excess = np.clip(shares - caps, 0.0, None)
+        extra = excess.sum(axis=1, keepdims=True)
+        if float(np.max(extra)) <= 1e-10:
+            break
+        shares = np.minimum(shares, caps)
+        room = np.clip(caps - shares, 0.0, None)
+        room_sum = room.sum(axis=1, keepdims=True)
+        add = np.zeros_like(shares)
+        open_room = room_sum.ravel() > 1e-12
+        add[open_room] = room[open_room] / room_sum[open_room] * extra[open_room]
+        shares = shares + np.minimum(add, room)
+    shares = np.clip(shares, 0.0, caps)
+    return shares / np.maximum(shares.sum(axis=1, keepdims=True), 1e-12)
 
 
 def _share_weight(
     minutes: np.ndarray,
-    usage: np.ndarray,
+    rate: np.ndarray,
     latents: np.ndarray,
     stat: int,
 ) -> np.ndarray:
     shock = latents[:, :, stat]
     multiplier = np.exp(_STAT_LOG_SIGMA * shock - 0.5 * _STAT_LOG_SIGMA**2)
-    return np.maximum(minutes, 0.0) * np.maximum(usage, 0.0) * multiplier
+    return three_make_weight(minutes, rate) * multiplier
 
 
 def _pools(

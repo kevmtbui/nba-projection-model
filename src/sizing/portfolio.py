@@ -18,6 +18,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from src.markets.config import LINE_ATOL, STAT_BY_MARKET
+from src.markets.ev import narrow_edges
 from src.markets.schema import Edge, EdgeBook, MarketKey, Side
 from src.simulation.engine import GameDraws
 from src.sizing.config import FAMILY_RHO, PLAYER_CROSS_TEAM_RHO, PLAYER_SAME_RHO
@@ -55,8 +56,13 @@ def size_book(
     draws: GameDraws | Mapping[str, GameDraws] | None = None,
     teams: Mapping[str, tuple[str, str]] | None = None,
 ) -> BetSlip:
-    """Size every edge, haircut same-game legs, then enforce the caps."""
+    """Keep the best price on each contract, size it, then enforce the caps.
+
+    Each game keeps one total and one side (spread or moneyline) before the
+    per-game count cap, so adjacent lines are not stacked.
+    """
     sizing = resolve_config(bankroll, config)
+    book = book.model_copy(update={"edges": _eligible_edges(book.edges, sizing.max_bets_per_game)})
     draw_map = _draw_map(draws)
     team_map = _team_map(teams)
     tickets = [_from_edge(edge, sizing) for edge in book.edges]
@@ -67,6 +73,50 @@ def size_book(
     live = [ticket for ticket in tickets if _cash(ticket, sizing.bankroll) > 0.0 and ticket.stake_pct > 0.0]
     live.sort(key=_sort_key)
     return _slip(book, sizing, live)
+
+
+def _eligible_edges(edges: Sequence[Edge], max_per_game: int | None) -> list[Edge]:
+    """One total and one side per game, then the per-game count cap."""
+    priced = narrow_edges(edges, max_per_game=None)
+    collapsed = _collapse_main_markets(priced)
+    if max_per_game is None:
+        return collapsed
+    return _cap_edges(collapsed, max_per_game)
+
+
+def _collapse_main_markets(edges: Sequence[Edge]) -> list[Edge]:
+    """Highest-EV total, and the single best spread or moneyline, per game."""
+    grouped: dict[str, list[Edge]] = defaultdict(list)
+    for edge in edges:
+        grouped[edge.game_id].append(edge)
+    kept: list[Edge] = []
+    for group in grouped.values():
+        totals = [edge for edge in group if edge.market is MarketKey.totals]
+        sides = [edge for edge in group if edge.market in _SIDE_MARKETS]
+        rest = [edge for edge in group if edge.market not in _SIDE_MARKETS and edge.market is not MarketKey.totals]
+        kept.extend(rest)
+        if totals:
+            kept.append(max(totals, key=_market_rank))
+        if sides:
+            kept.append(max(sides, key=_market_rank))
+    return kept
+
+
+def _market_rank(edge: Edge) -> tuple[float, float, int, float]:
+    favored = 1 if edge.side in {Side.home, Side.over} else 0
+    line = 0.0 if edge.line is None else abs(float(edge.line))
+    return (edge.ev, edge.decimal_odds, favored, -line)
+
+
+def _cap_edges(edges: Sequence[Edge], limit: int) -> list[Edge]:
+    grouped: dict[str, list[Edge]] = defaultdict(list)
+    for edge in edges:
+        grouped[edge.game_id].append(edge)
+    kept: list[Edge] = []
+    for group in grouped.values():
+        ranked = sorted(group, key=lambda edge: (edge.ev, edge.decimal_odds), reverse=True)
+        kept.extend(ranked[:limit])
+    return kept
 
 
 def _from_edge(edge: Edge, config: SizingConfig) -> _Ticket:

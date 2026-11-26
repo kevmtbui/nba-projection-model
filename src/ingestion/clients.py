@@ -593,6 +593,9 @@ def possessions_from_actions(
     rows: list[PossessionEvent] = []
     offense: int | None = None
     bucket: dict[str, Any] | None = None
+    # The next possession starts when this one ends. A v3 row often contains
+    # only the terminal shot, so the previous clock is the real start.
+    gained_at: str | None = None
     home_score = 0
     away_score = 0
 
@@ -602,7 +605,7 @@ def possessions_from_actions(
         return away_score - home_score
 
     def close(end_clock: str) -> None:
-        nonlocal bucket
+        nonlocal bucket, gained_at
         if bucket is None:
             return
         recorded = bucket["fga"] + bucket["fta"] + bucket["tov"] + bucket["oreb"] + bucket["points"]
@@ -635,6 +638,7 @@ def possessions_from_actions(
                 )
             )
         bucket = None
+        gained_at = end_clock
 
     def begin(team_id: int, clock: str, period: int) -> None:
         nonlocal offense, bucket
@@ -642,7 +646,7 @@ def possessions_from_actions(
         bucket = {
             "offense": team_id,
             "period": period,
-            "start_clock": clock,
+            "start_clock": gained_at or clock,
             "margin": margin(team_id),
             "points": 0,
             "fga": 0,
@@ -662,6 +666,7 @@ def possessions_from_actions(
         if current_period and period != current_period:
             close(clock)
             offense = None
+            gained_at = None
         current_period = period
         scored = _score_pair(action)
         kind = _action_kind(action)
@@ -686,7 +691,10 @@ def possessions_from_actions(
             begin(team_id, clock, period)
         if bucket is None:
             continue
-        _apply_action(bucket, kind, action)
+        points_added = 0
+        if scored is not None:
+            points_added = (scored[0] + scored[1]) - (home_score + away_score)
+        _apply_action(bucket, kind, action, points_added=max(points_added, 0))
         if scored is not None:
             home_score, away_score = scored
         if kind in {"made_fg", "turnover", "last_ft"}:
@@ -697,10 +705,16 @@ def possessions_from_actions(
     return rows
 
 
-def _apply_action(bucket: dict[str, Any], kind: str, action: dict[str, Any]) -> None:
+def _apply_action(
+    bucket: dict[str, Any],
+    kind: str,
+    action: dict[str, Any],
+    *,
+    points_added: int = 0,
+) -> None:
     if kind in {"made_fg", "missed_fg"}:
         bucket["fga"] += 1
-        three = _is_three(action)
+        three = _is_three(action) or points_added == 3
         if three:
             bucket["fg3a"] += 1
         if kind == "made_fg":
@@ -711,7 +725,7 @@ def _apply_action(bucket: dict[str, Any], kind: str, action: dict[str, Any]) -> 
                 bucket["fg3m"] += 1
     elif kind in {"ft", "last_ft"}:
         bucket["fta"] += 1
-        if _is_make(action):
+        if _is_make(action) or points_added >= 1:
             bucket["ftm"] += 1
             bucket["points"] += 1
     elif kind == "turnover":
@@ -728,7 +742,8 @@ def _action_kind(action: dict[str, Any]) -> str:
     if "free" in label:
         return "last_ft" if _is_last_free_throw(sub, action) else "ft"
     if label == "rebound":
-        if "off" in sub:
+        text = f"{sub} {action.get('description') or ''}".lower()
+        if "offens" in text:
             return "oreb"
         return "def_reb"
     if label == "turnover":
@@ -737,16 +752,23 @@ def _action_kind(action: dict[str, Any]) -> str:
 
 
 def _is_three(action: dict[str, Any]) -> bool:
-    label = f"{action.get('actionType') or ''} {action.get('subType') or ''}".lower()
-    return "3" in label
+    label = (
+        f"{action.get('actionType') or ''} {action.get('subType') or ''} "
+        f"{action.get('description') or ''}"
+    ).lower()
+    if "3pt" in label or "3-pt" in label or "three" in label:
+        return True
+    return _optional_int(action.get("shotValue")) == 3
 
 
 def _is_make(action: dict[str, Any]) -> bool:
     shot = str(action.get("shotResult") or "").lower()
     if shot:
         return "made" in shot or shot in {"1", "true"}
-    description = str(action.get("description") or "").lower()
-    return "made" in description or description.startswith("makes ")
+    label = f"{action.get('actionType') or ''} {action.get('description') or ''}".lower()
+    if "miss" in label:
+        return False
+    return "made" in label or "makes " in label
 
 
 def _is_last_free_throw(sub: str, action: dict[str, Any]) -> bool:

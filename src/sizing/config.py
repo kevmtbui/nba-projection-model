@@ -10,6 +10,8 @@ MAX_BET_PCT = 0.03
 MIN_BET_PCT = 0.0
 MAX_GAME_PCT = 0.05
 MAX_SLATE_PCT = 0.10
+# One price per contract, then the two highest-EV bets on a game.
+MAX_BETS_PER_GAME = 2
 UNIT = None
 
 # Absolute correlation by unordered market family. Sign is applied separately.

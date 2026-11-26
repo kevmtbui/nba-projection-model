@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-import numpy as np
+from datetime import date
 
+import numpy as np
+import polars as pl
+import pytest
+
+from src.pipeline.boxscore import projected_threes
 from src.simulation.parameters import PLAYER_DTYPE, GameParameters, SideParameters
 from src.simulation.players import simulate_players
+from src.simulation.priors import build_player_priors
 from src.simulation.scoring import ScoringDraws, simulate_scoring
 
 HOME = 1
@@ -63,6 +69,125 @@ def test_doubled_foul_rate_increases_fouls_and_cuts_minutes() -> None:
     assert doubled.minutes.mean() < base.minutes.mean() - 1.0
 
 
+def test_rebounds_and_assists_follow_rates_rather_than_points() -> None:
+    roster = np.array(
+        [
+            _row(10, HOME, mpg=34.0, usage=0.45, starter=True, reb_per_min=0.04, ast_per_min=0.04),
+            _row(11, HOME, mpg=32.0, usage=0.12, starter=True, reb_per_min=0.45, ast_per_min=0.04),
+            _row(12, HOME, mpg=30.0, usage=0.12, starter=True, reb_per_min=0.04, ast_per_min=0.40),
+            _row(20, AWAY, mpg=34.0, usage=0.30, starter=True),
+        ],
+        dtype=PLAYER_DTYPE,
+    )
+    draws = simulate_players(
+        _params(roster),
+        _scores(4_000, (28, 28, 28, 28), (26, 26, 26, 26)),
+        _rng(7),
+    )
+    points = draws.points.mean(axis=0)
+    rebounds = draws.rebounds.mean(axis=0)
+    assists = draws.assists.mean(axis=0)
+    assert points[0] > points[1]
+    assert points[0] > points[2]
+    assert rebounds[1] > rebounds[0] * 2
+    assert assists[2] > assists[0] * 2
+    assert rebounds[0] < 8.0
+
+
+def test_one_team_does_not_project_two_thirty_point_scorers() -> None:
+    roster = np.array(
+        [
+            _row(1, HOME, mpg=36.0, usage=0.30, starter=True, pts_per_min=0.85),
+            _row(2, HOME, mpg=34.0, usage=0.26, starter=True, pts_per_min=0.62),
+            _row(3, HOME, mpg=32.0, usage=0.22, starter=True, pts_per_min=0.50),
+            _row(4, HOME, mpg=28.0, usage=0.12, starter=False, pts_per_min=0.42),
+            _row(5, HOME, mpg=26.0, usage=0.10, starter=False, pts_per_min=0.40),
+            _row(6, HOME, mpg=22.0, usage=0.08, starter=False, pts_per_min=0.38),
+            _row(7, HOME, mpg=18.0, usage=0.07, starter=False, pts_per_min=0.36),
+            _row(8, HOME, mpg=15.0, usage=0.06, starter=False, pts_per_min=0.34),
+            _row(9, HOME, mpg=12.0, usage=0.05, starter=False, pts_per_min=0.32),
+            _row(20, AWAY, mpg=34.0, usage=0.28, starter=True, pts_per_min=0.55),
+        ],
+        dtype=PLAYER_DTYPE,
+    )
+    draws = simulate_players(_params(roster), _scores(4_000, (29, 29, 29, 28), (28, 28, 28, 28)), _rng(11))
+    means = np.sort(draws.points[:, draws.team_id == HOME].mean(axis=0))[::-1]
+
+    assert 25.0 <= means[0] <= 31.0
+    assert 18.0 <= means[1] <= 23.0
+    assert 13.0 <= means[2] <= 17.0
+    assert 8.0 <= means[3] <= 12.6
+    assert 8.0 <= means[4] <= 12.0
+    assert int(np.sum(means >= 30.0)) <= 1
+    assert int(np.sum(means >= 28.0)) <= 1
+
+
+def test_rookie_scoring_rate_shrinks_toward_the_rotation_prior() -> None:
+    tip = date(2024, 11, 20)
+    rows = [_rookie_box(on=date(2024, 11, day), game_id=f"r{day}") for day in (1, 2)]
+    for player_id, minutes in enumerate((32, 30, 26, 24, 22, 18, 16, 14), start=2):
+        for index in range(30):
+            rows.append(
+                _rookie_box(
+                    on=date(2024, 10, 1),
+                    game_id=f"v{player_id}-{index}",
+                    player_id=player_id,
+                    minutes=minutes,
+                    points=round(0.45 * minutes),
+                )
+            )
+    priors = build_player_priors(
+        pl.DataFrame(rows),
+        season="2024-25",
+        target_date=tip,
+        team_ids=(HOME,),
+    )
+    rookie = priors.filter(pl.col("player_id") == 1).row(0, named=True)
+    assert float(rookie["pts_per_min"]) < 0.70
+    roster = np.array(
+        [
+            _row(
+                int(row["player_id"]),
+                HOME,
+                mpg=float(row["mpg"]),
+                usage=float(row["usage"]),
+                starter=bool(row["is_starter"]),
+                pts_per_min=float(row["pts_per_min"]),
+                fg3m_per_min=float(row["fg3m_per_min"]),
+                reb_per_min=float(row["reb_per_min"]),
+                ast_per_min=float(row["ast_per_min"]),
+                ts_factor=float(row["ts_factor"]),
+            )
+            for row in priors.sort("mpg", descending=True).iter_rows(named=True)
+        ],
+        dtype=PLAYER_DTYPE,
+    )
+    draws = simulate_players(_params(roster), _scores(3_000, (29, 29, 29, 28), (28, 28, 28, 28)), _rng(13))
+    rookie_points = draws.points[:, draws.player_id == 1].mean()
+    # Two games at 34 points still land near a third option, not a 25-point role.
+    assert 13.0 <= float(rookie_points) <= 19.0
+
+
+def test_non_shooter_projects_zero_threes_while_scoring() -> None:
+    assert projected_threes(32.0, 0.0) == 0.0
+    assert projected_threes(32.0, 0.0) != pytest.approx(0.10 * 14.0)
+    roster = np.array(
+        [
+            _row(1, HOME, mpg=34.0, usage=0.22, starter=True, pts_per_min=0.55, fg3m_per_min=0.12),
+            _row(2, HOME, mpg=32.0, usage=0.28, starter=True, pts_per_min=0.50, fg3m_per_min=0.0),
+            _row(3, HOME, mpg=30.0, usage=0.18, starter=True, pts_per_min=0.48, fg3m_per_min=0.10),
+            _row(4, HOME, mpg=24.0, usage=0.12, starter=False, pts_per_min=0.40, fg3m_per_min=0.08),
+            _row(20, AWAY, mpg=34.0, usage=0.25, starter=True, pts_per_min=0.55, fg3m_per_min=0.10),
+        ],
+        dtype=PLAYER_DTYPE,
+    )
+    draws = simulate_players(_params(roster), _scores(1_500, (29, 29, 29, 28), (28, 28, 28, 28)), _rng(17))
+    center = draws.player_id == 2
+    assert float(draws.points[:, center].mean()) >= 12.0
+    assert float(draws.fg3m[:, center].mean()) == 0.0
+    assert float(draws.fg3m[:, draws.player_id == 1].mean()) > 0.5
+
+
 def test_empty_roster_returns_empty_player_arrays() -> None:
     params = _params(np.empty(0, dtype=PLAYER_DTYPE))
     scoring = simulate_scoring(params, n_sims=32, seed=0)
@@ -101,8 +226,54 @@ def _row(
     usage: float,
     starter: bool,
     fouls_per_min: float = 0.08,
+    reb_per_min: float = 0.22,
+    ast_per_min: float = 0.16,
+    ts_factor: float = 1.0,
+    pts_per_min: float = 0.55,
+    fg3m_per_min: float = 0.08,
 ) -> tuple[object, ...]:
-    return (player_id, team_id, mpg, usage, 0.55, 0.22, 0.16, 0.08, fouls_per_min, starter)
+    return (
+        player_id,
+        team_id,
+        mpg,
+        usage,
+        pts_per_min,
+        reb_per_min,
+        ast_per_min,
+        fg3m_per_min,
+        fouls_per_min,
+        starter,
+        ts_factor,
+    )
+
+
+def _rookie_box(
+    *,
+    on: date,
+    game_id: str,
+    player_id: int = 1,
+    minutes: float = 28.0,
+    points: float = 34.0,
+) -> dict[str, object]:
+    return {
+        "season": "2024-25",
+        "season_type": "Regular Season",
+        "game_date": on,
+        "game_id": game_id,
+        "team_id": HOME,
+        "player_id": player_id,
+        "player_name": f"p{player_id}",
+        "minutes": minutes,
+        "points": points,
+        "rebounds": 4,
+        "assists": 3,
+        "fg3m": 0 if player_id == 1 else 1,
+        "fouls": 2,
+        "fga": 12,
+        "fta": 2,
+        "turnovers": 1,
+        "start_position": "PG" if player_id <= 5 else "",
+    }
 
 
 def _params(players: np.ndarray, *, crew_foul_rate: float = 0.20) -> GameParameters:

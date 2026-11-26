@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from src.features.io import scan_history
 from src.features.schema import MatchupSlate, MatchupVector
 from src.simulation.config import N_SIMS
 from src.simulation.distributions import (
@@ -25,9 +26,14 @@ from src.simulation.distributions import (
     team_total_distribution,
     total_distribution,
 )
-from src.simulation.parameters import GameParameters, prepare_game
+from src.simulation.parameters import GameParameters, ensure_home_court, prepare_game
 from src.simulation.players import PlayerDraws, simulate_players
-from src.simulation.priors import LeagueBaseline, league_baseline, load_player_table
+from src.simulation.priors import (
+    LeagueBaseline,
+    blend_team_form,
+    build_player_priors,
+    league_baseline,
+)
 from src.simulation.schema import GameSimulation, SlateSimulation
 from src.simulation.scoring import ScoringDraws, simulate_scoring
 from src.storage import ParquetLake
@@ -111,10 +117,23 @@ def simulate_matchup(
     seed: int = 0,
     baseline: LeagueBaseline | None = None,
 ) -> GameSimulation:
-    """Prepare one matchup from the lake, then draw and summarize it."""
+    """Prepare one matchup from the lake, then draw and summarize it.
+
+    Home court is held on the standard NBA band. Team eFG and player rates
+    blend the slate season with earlier seasons when both are in the lake.
+    """
     prior = baseline if baseline is not None else league_baseline(lake, target_date)
-    players = load_player_table(lake, matchup, target_date, injuries, roster=roster)
-    params = prepare_game(matchup, players, prior)
+    boxscores = scan_history(lake, "boxscores", target_date).collect()
+    tipped = blend_team_form(ensure_home_court(matchup), boxscores)
+    players = build_player_priors(
+        boxscores,
+        season=tipped.season,
+        target_date=target_date,
+        team_ids=(tipped.home_team_id, tipped.away_team_id),
+        injuries=injuries,
+        roster=roster,
+    )
+    params = prepare_game(tipped, players, prior)
     return summarize(run_game(params, n_sims=n_sims, seed=seed))
 
 
@@ -130,7 +149,9 @@ def simulate_slate(
     """Simulate each slate game with seed ``seed + int(game_id)``.
 
     ``roster`` is the active list for a season the lake has not played. Player
-    rates still come from the latest season that has box scores.
+    rates still come from the latest season that has box scores, blended with
+    earlier seasons once the slate season has games. Home court is applied on
+    every game.
     """
     prior = league_baseline(lake, slate.target_date)
     games = {

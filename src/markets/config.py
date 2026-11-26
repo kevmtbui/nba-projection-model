@@ -4,15 +4,20 @@ from __future__ import annotations
 
 # Keep a row when EV is strictly above this stake-fraction.
 EV_THRESHOLD = 0.0
+# Weight on the sharp fair price once a raw edge reaches EDGE_BLEND_SPAN.
+# Smaller disagreements keep more of the model, so a 7-point edge stays a
+# bet. A 40–90 point edge is pulled into about 4–9 points.
+MARKET_BLEND = 0.90
+EDGE_BLEND_SPAN = 0.40
 DEVIG_METHOD = "multiplicative"
 AGGREGATION = "weighted"
 
-# Cross-book weights for the sharp consensus. Names are Odds API book keys.
+# Cross-book weights for the sharp consensus. Names are Odds API book keys
+# on a ``us,eu`` snapshot. Retail books are the fallback when none of these quote.
 SHARP_WEIGHTS = {
-    "pinnacle": 0.45,
-    "circa": 0.25,
-    "bookmaker": 0.20,
-    "betcris": 0.10,
+    "pinnacle": 0.55,
+    "lowvig": 0.25,
+    "betonlineag": 0.20,
 }
 
 # Retail books a bettor can place. Sharp offshore books stay in the consensus.
@@ -20,6 +25,7 @@ ONTARIO_BOOKS = (
     "fanduel",
     "draftkings",
     "betmgm",
+    "betrivers",
     "bet365",
     "pointsbetus",
     "thescorebet",
@@ -36,7 +42,8 @@ LINE_ATOL = 1e-6
 
 ODDS_API_BASE_URL = "https://api.the-odds-api.com/v4"
 ODDS_API_SPORT = "basketball_nba"
-ODDS_API_REGIONS = "us"
+# ``eu`` is what puts Pinnacle on the snapshot next to the US books.
+ODDS_API_REGIONS = "us,eu"
 ODDS_API_TIMEOUT = 30.0
 ODDS_API_KEY_ENV = "ODDS_API_KEY"
 

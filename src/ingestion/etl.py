@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from src.config import DEFAULT_BACKFILL_SEASONS, ensure_data_dirs
 from src.ingestion.clients import NbaDataClient
@@ -68,6 +69,9 @@ class IngestionPipeline:
                             game.game_id,
                         )
                         return
+                    if _already_ingested(self.lake, game):
+                        logger.info("Already ingested %s", game.game_id)
+                        return
                     possessions: list = []
                     boxes: list = []
                     try:
@@ -107,6 +111,26 @@ def _is_scheduled(game: GameMeta) -> bool:
     if not status or "final" in status:
         return False
     return True
+
+
+def _already_ingested(lake: ParquetLake, game: GameMeta) -> bool:
+    """True when this game's detail files are on disk.
+
+    A ``game_date`` directory, or a shared ``possessions.parquet`` left by an
+    older write, is not enough. Those partitions held one game and used to
+    hide the rest of the slate.
+    """
+    return all(_detail_file(lake, entity, game).is_file() for entity in ("possessions", "boxscores"))
+
+
+def _detail_file(lake: ParquetLake, entity: str, game: GameMeta) -> Path:
+    return (
+        lake.root
+        / entity
+        / f"season={game.season}"
+        / f"game_date={game.game_date.isoformat()}"
+        / f"{game.game_id}.parquet"
+    )
 
 
 async def run_backfill(

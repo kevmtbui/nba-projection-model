@@ -17,6 +17,7 @@ from src.markets.schema import MarketKey, Side
 from src.sizing.config import (
     KELLY_FRACTION,
     MAX_BET_PCT,
+    MAX_BETS_PER_GAME,
     MAX_GAME_PCT,
     MAX_SLATE_PCT,
     MIN_BET_PCT,
@@ -51,8 +52,18 @@ class SizingConfig(BaseModel):
     min_bet_pct: float = Field(default=MIN_BET_PCT, ge=0, le=1)
     max_game_pct: float = Field(default=MAX_GAME_PCT, gt=0, le=1)
     max_slate_pct: float = Field(default=MAX_SLATE_PCT, gt=0, le=1)
+    max_bets_per_game: int | None = MAX_BETS_PER_GAME
     unit: float | None = UNIT
     anchor: Anchor = Anchor.model
+
+    @field_validator("max_bets_per_game")
+    @classmethod
+    def bet_cap_is_positive(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        if value < 1:
+            raise ValueError("max_bets_per_game must be at least 1")
+        return int(value)
 
     @field_validator("unit")
     @classmethod

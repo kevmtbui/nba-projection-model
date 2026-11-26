@@ -103,6 +103,14 @@ def test_means_track_pace_and_offensive_rating() -> None:
     assert total.mean() == pytest.approx(expected_total, abs=1.0)
 
 
+def test_totals_and_spreads_match_nba_game_spread() -> None:
+    draws = simulate_scoring(_params(), n_sims=8_000, seed=15)
+    total = draws.home_pts + draws.away_pts
+    margin = draws.home_pts.astype(np.float64) - draws.away_pts.astype(np.float64)
+    assert 17.0 <= float(total.std(ddof=1)) <= 19.0
+    assert 12.0 <= float(margin.std(ddof=1)) <= 13.5
+
+
 def test_negative_binomial_dispersion_matches_the_overdispersion() -> None:
     rng = np.random.Generator(np.random.PCG64(4))
     mean = np.full(20_000, 110.0)

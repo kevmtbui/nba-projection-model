@@ -10,6 +10,10 @@ import polars as pl
 from src.config import PARQUET_DIR, ensure_data_dirs
 from src.schemas import GameMeta, PlayerBoxScore, PossessionEvent, TrackingPoint
 
+# One file per game. A shared name in the date partition is replaced on the
+# next write, so a slate of 8–12 games used to keep only the last one.
+_PER_GAME_ENTITIES = frozenset({"boxscores", "possessions", "tracking"})
+
 
 class ParquetLake:
     """Write normalized entity batches into columnar partitions."""
@@ -24,25 +28,24 @@ class ParquetLake:
         return path
 
     def write_games(self, games: Sequence[GameMeta]) -> list[Path]:
+        """Schedule batches stay one ``games.parquet`` per season and date."""
         return self._write_models("games", games, filename="games.parquet")
 
     def write_possessions(self, possessions: Sequence[PossessionEvent]) -> list[Path]:
-        return self._write_models(
-            "possessions", possessions, filename="possessions.parquet"
-        )
+        return self._write_models("possessions", possessions)
 
     def write_boxscores(self, boxes: Sequence[PlayerBoxScore]) -> list[Path]:
-        return self._write_models("boxscores", boxes, filename="boxscores.parquet")
+        return self._write_models("boxscores", boxes)
 
     def write_tracking(self, points: Sequence[TrackingPoint]) -> list[Path]:
-        return self._write_models("tracking", points, filename="tracking.parquet")
+        return self._write_models("tracking", points)
 
     def _write_models(
         self,
         entity: str,
         models: Sequence[GameMeta | PossessionEvent | PlayerBoxScore | TrackingPoint],
         *,
-        filename: str,
+        filename: str | None = None,
     ) -> list[Path]:
         if not models:
             return []
@@ -55,16 +58,43 @@ class ParquetLake:
         frame = _align_file_schema(
             entity, pl.DataFrame(rows, schema=_ENTITY_SCHEMA[entity])
         )
+        if entity in _PER_GAME_ENTITIES:
+            return self._write_game_files(entity, frame)
         written: list[Path] = []
         for (season, game_date), group in frame.group_by(["season", "game_date"]):
             date_str = str(game_date)
-            out = self._partition_path(entity, str(season), date_str) / filename
+            out = self._partition_path(entity, str(season), date_str) / (
+                filename or f"{entity}.parquet"
+            )
+            group.drop(["season", "game_date"]).write_parquet(out)
+            written.append(out)
+        return written
+
+    def _write_game_files(self, entity: str, frame: pl.DataFrame) -> list[Path]:
+        """One ``<game_id>.parquet`` inside each season / game_date partition."""
+        written: list[Path] = []
+        cleared: set[Path] = set()
+        for (season, game_date, game_id), group in frame.group_by(
+            ["season", "game_date", "game_id"]
+        ):
+            partition = self._partition_path(entity, str(season), str(game_date))
+            if partition not in cleared:
+                _remove_shared_partition_file(partition, entity)
+                cleared.add(partition)
+            out = partition / f"{game_id}.parquet"
             group.drop(["season", "game_date"]).write_parquet(out)
             written.append(out)
         return written
 
     def glob(self, entity: str) -> Iterable[Path]:
         yield from sorted((self.root / entity).rglob("*.parquet"))
+
+
+def _remove_shared_partition_file(partition: Path, entity: str) -> None:
+    """Drop the old one-file-per-date object so it is not scanned beside game files."""
+    shared = partition / f"{entity}.parquet"
+    if shared.is_file():
+        shared.unlink()
 
 
 def _align_file_schema(entity: str, frame: pl.DataFrame) -> pl.DataFrame:

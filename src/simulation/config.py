@@ -15,15 +15,25 @@ QUANTILE_GRID = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95)
 # collapse the possession draw.
 LEAGUE_PACE = 100.0
 PACE_SIGMA_PRIOR = 4.5
-PACE_SIGMA_MIN = 2.5
+# A short sample cannot pull game-to-game possession noise below this.
+# With the scoring residual scale, a 4-possession floor keeps game totals
+# near a 17–19 point standard deviation.
+PACE_SIGMA_MIN = 4.0
 PACE_MIN = 88.0
 PACE_MAX = 112.0
 
 # Opening-night scoring mean when no factor, hat, or bucket PPP is finite.
-LEAGUE_ORTG = 110.0
+# 113.5 points per 100 possessions is the modern NBA mean: about 227 points
+# in a 100-possession game. Raw play-by-play rows are not allowed to replace it
+# with a ~105 offensive rating.
+LEAGUE_ORTG = 113.5
 LEAGUE_PPP = LEAGUE_ORTG / 100.0
 PPP_MIN = 0.70
 PPP_MAX = 1.55
+# League baseline PPP stays inside this band. A possession dump that still
+# contains uncleaned play-by-play rows reports ~1.05 and is lifted to the floor.
+PPP_BASELINE_MIN = 1.125
+PPP_BASELINE_MAX = 1.155
 
 LEAGUE_EFG = 0.545
 LEAGUE_TOV = 0.128
@@ -65,6 +75,10 @@ ENV_CORR = 0.25
 LOG_EFFICIENCY_SIGMA = 0.03
 # Negative-binomial variance / mean for a quarter point total.
 SCORE_OVERDISPERSION = 1.15
+# Quarter draws are nearly independent, so the raw margin standard deviation
+# sits near 16. Scaling each quarter's residual toward its mean leaves the
+# shared pace shock in the total and puts spreads near 12–13.5 points.
+SCORE_RESIDUAL_SCALE = 0.78
 
 MAX_OT = 4
 OT_SECONDS = 300.0
@@ -77,6 +91,42 @@ TEAM_FACTOR_CORR = 0.15
 
 ROTATION_LIMIT = 10
 STARTER_SHARE = 0.5
+
+# Vacated usage is softmax-spread across the active rotation, then clipped.
+# A 36% share is the top of a realistic injury game; the rest stays with
+# secondary and bench creators. Temperature is on the usage scale: higher
+# values flatten the split so one star does not absorb the whole vacancy.
+USAGE_CAP = 0.36
+USAGE_REDIST_TEMPERATURE = 0.45
+# League true shooting. Usage above a player's baseline decays TS% with the
+# roster slope, and that decay scales only the point weight.
+LEAGUE_TS = 0.575
+TS_FACTOR_FLOOR = 0.85
+# Current-season games at which current form and multi-season history tie.
+# A partial season stays mostly on the prior two seasons.
+FORM_PRIOR_GAMES = 40.0
+# Games of league-mean PPP mixed into a team that already has a sample.
+# 16 keeps real team-to-team separation while the anchor stays near 1.135 PPP.
+# Opening night (zero games) keeps the structural or hat rating.
+RATING_PRIOR_GAMES = 16.0
+# Rotation scoring rate. 0.45 points per minute is about 16 points in 35 minutes.
+PTS_PER_MIN_PRIOR = 0.45
+# A 60-minute rookie is still ~79% of the way back to 0.45. A multi-season
+# star, with thousands of minutes, is no longer flattened toward that rate.
+PTS_PER_MIN_PRIOR_MINUTES = 220.0
+# Concave map on minutes * points-per-minute, then share caps.
+# 0.90 leaves a #1 option near 25–31 points on a 113–115 point team.
+POINT_SHARE_EXPONENT = 0.90
+POINT_SHARE_CAP = 0.31
+SECONDARY_POINT_SHARE_CAP = 0.25
+# Ranks are 1-based by minutes. These players keep a minute-proportional floor.
+ROTATION_FLOOR_RANK_START = 4
+ROTATION_FLOOR_RANK_END = 9
+ROTATION_MINUTE_FLOOR = 0.35
+# Standard home court, points per 100 (~+2.5 to +3.0 points, ~+0.025 PPP).
+HCA_PRIOR_PER_100 = 2.75
+HCA_MIN_PER_100 = 2.5
+HCA_MAX_PER_100 = 3.0
 
 FTR_MULTIPLIER_MIN = 0.75
 FTR_MULTIPLIER_MAX = 1.35

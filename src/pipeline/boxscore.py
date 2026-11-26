@@ -3,6 +3,8 @@
 Each ``StatSummary.mean`` is the average of that stat across every draw in
 ``n_sims``. PRA uses the mean of the per-draw sum. Quantiles stay on the
 same grid the simulator stored (0.25 and 0.75 are the interquartile range).
+Printed 3PM is that simulated make total. It is not a fraction of points:
+the simulator shares the team three pool by minutes times ``fg3m_per_min``.
 """
 
 from __future__ import annotations
@@ -12,11 +14,15 @@ from dataclasses import dataclass
 
 from src.features.schema import MatchupSlate, MatchupVector
 from src.markets.schema import MarketKey, MarketPair
+from src.simulation.players import three_make_weight
 from src.simulation.schema import GameSimulation, PlayerStatDistribution, SlateSimulation, StatSummary
 
 _SHARP_BOOKS = ("pinnacle", "bookmaker", "circa", "betcris")
-_HEADERS = ("Player", "Minutes", "PTS", "REB", "AST", "3PM", "PRA")
-_NUMERIC = {1, 2, 3, 4, 5, 6}
+
+# Printed and posted lines keep the top of the rotation. Bench minutes under
+# this floor, and anyone past the first four, stay in the simulation only.
+DISPLAY_LIMIT = 4
+DISPLAY_MINUTES = 20.0
 
 
 @dataclass(frozen=True)
@@ -70,6 +76,14 @@ class GameBox:
     total: float | None
 
 
+def projected_threes(minutes: float, fg3m_per_min: float) -> float:
+    """Expected threes from minutes and make rate, before the team pool.
+
+    A player with ``fg3m_per_min == 0`` projects 0 threes at any point total.
+    """
+    return float(three_make_weight(minutes, fg3m_per_min))
+
+
 def player_average(player: PlayerStatDistribution) -> PlayerAverage:
     """Copy one player's means and the 25th and 75th percentiles."""
     return PlayerAverage(
@@ -121,16 +135,35 @@ def game_boxes(
     return boxes
 
 
+def display_rotation(players: Sequence[PlayerAverage]) -> tuple[PlayerAverage, ...]:
+    """Top ``DISPLAY_LIMIT`` players at or above ``DISPLAY_MINUTES``."""
+    ordered = sorted(players, key=_minutes_key)
+    kept = [player for player in ordered if player.minutes + 1e-9 >= DISPLAY_MINUTES]
+    return tuple(kept[:DISPLAY_LIMIT])
+
+
+def compact_player_line(player: PlayerAverage, *, name_width: int | None = None) -> str:
+    """One player, one line: minutes, points, rebounds, assists, threes."""
+    name = player.player_name if name_width is None else _fit_name(player.player_name, name_width)
+    return (
+        f"{name}  {player.minutes:.1f}  "
+        f"{player.points:.1f} ({_bound(player.points_p25)}-{_bound(player.points_p75)})  "
+        f"{player.rebounds:.1f} ({_bound(player.rebounds_p25)}-{_bound(player.rebounds_p75)})  "
+        f"{player.assists:.1f} ({_bound(player.assists_p25)}-{_bound(player.assists_p75)})  "
+        f"{player.fg3m:.1f}"
+    )
+
+
 def format_player_box_scores(
     simulations: SlateSimulation | None,
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> str:
-    """Aligned tables grouped by game, then by team. An empty slate is an empty string."""
+    """One compact line per rotation player. An empty slate is an empty string."""
     if simulations is None or not simulations.games:
         return ""
     blocks = [_render_game(box) for box in game_boxes(simulations, slate, pairs)]
-    return "\n\n".join(blocks)
+    return "\n\n".join(block for block in blocks if block)
 
 
 def _game_box(game: GameSimulation, matchup: MatchupVector | None, lines: MarketLines) -> GameBox:
@@ -205,47 +238,28 @@ def _preferred_line(pairs: Sequence[MarketPair], market: MarketKey) -> float | N
 
 
 def _render_game(box: GameBox) -> str:
-    sections = [f"{box.game_id}  {box.away.label} @ {box.home.label}"]
+    sections = [f"{box.game_id}  {box.away.label} @ {box.home.label}", "Player  MIN  PTS  REB  AST  3PM"]
     for team in (box.away, box.home):
-        sections.append(f"{team.label}\n{_render_team(team)}")
-    return "\n\n".join(sections)
+        shown = display_rotation(team.players)
+        if not shown:
+            continue
+        sections.append(team.label)
+        sections.extend(compact_player_line(player) for player in shown)
+    if len(sections) == 2:
+        return ""
+    return "\n".join(sections)
 
 
-def _render_team(team: TeamBox) -> str:
-    rows = [
-        [
-            player.player_name,
-            _num(player.minutes),
-            _num(player.points),
-            _num(player.rebounds),
-            _num(player.assists),
-            _num(player.fg3m),
-            _num(player.pra),
-        ]
-        for player in team.players
-    ]
-    return _align(list(_HEADERS), rows)
+def _fit_name(name: str, width: int) -> str:
+    if len(name) <= width:
+        return name.ljust(width)
+    if width <= 3:
+        return name[:width]
+    return name[: width - 3] + "..."
 
 
-def _align(headers: list[str], rows: list[list[str]]) -> str:
-    widths = [len(header) for header in headers]
-    for row in rows:
-        for index, cell in enumerate(row):
-            widths[index] = max(widths[index], len(cell))
-
-    def render(row: list[str]) -> str:
-        cells = []
-        for index, cell in enumerate(row):
-            cells.append(cell.rjust(widths[index]) if index in _NUMERIC else cell.ljust(widths[index]))
-        return "  ".join(cells)
-
-    lines = [render(headers), render(["-" * width for width in widths])]
-    lines.extend(render(row) for row in rows)
-    return "\n".join(lines)
-
-
-def _num(value: float) -> str:
-    return f"{value:.1f}"
+def _bound(value: float) -> str:
+    return str(int(round(value)))
 
 
 def _quantile(stat: StatSummary, probability: float) -> float:

@@ -173,6 +173,8 @@ def test_possession_keyerror_uses_playbyplay_actions(monkeypatch) -> None:
     assert rows[0].field_goals_made == 1
     assert rows[0].start_clock == "11:00"
     assert rows[0].end_clock == "11:00"
+    assert rows[1].start_clock == "11:00"
+    assert rows[1].end_clock == "10:20"
 
 
 def test_modern_seasons_skip_pbpstats_v2(monkeypatch) -> None:
@@ -275,3 +277,72 @@ def test_playbyplay_actions_group_a_miss_and_a_defensive_rebound() -> None:
     assert rows[0].three_point_attempts == 1
     assert rows[0].points_scored == 0
     assert rows[0].end_clock == "8:40"
+
+
+def test_v3_rows_keep_the_clock_and_credit_threes_free_throws_and_boards() -> None:
+    actions = [
+        {
+            "period": 1,
+            "actionNumber": 1,
+            "clock": "PT10M00.00S",
+            "teamId": HOME,
+            "actionType": "Missed Shot",
+            "description": "MISS 3PT",
+            "scoreHome": 0,
+            "scoreAway": 0,
+        },
+        {
+            "period": 1,
+            "actionNumber": 2,
+            "clock": "PT09M40.00S",
+            "teamId": HOME,
+            "actionType": "rebound",
+            "description": "Offensive Rebound",
+            "scoreHome": 0,
+            "scoreAway": 0,
+        },
+        {
+            "period": 1,
+            "actionNumber": 3,
+            "clock": "PT09M20.00S",
+            "teamId": HOME,
+            "actionType": "Made Shot",
+            "description": "3PT jump shot",
+            "scoreHome": 3,
+            "scoreAway": 0,
+        },
+        {
+            "period": 1,
+            "actionNumber": 4,
+            "clock": "PT09M00.00S",
+            "teamId": AWAY,
+            "actionType": "freethrow",
+            "description": "Free Throw 1 of 2",
+            "scoreHome": 3,
+            "scoreAway": 0,
+        },
+        {
+            "period": 1,
+            "actionNumber": 5,
+            "clock": "PT09M00.00S",
+            "teamId": AWAY,
+            "actionType": "freethrow",
+            "description": "Free Throw 2 of 2",
+            "scoreHome": 3,
+            "scoreAway": 1,
+        },
+    ]
+    rows = possessions_from_actions(GAME, actions)
+    assert len(rows) == 2
+    home, away = rows
+    assert home.three_point_attempts == 2
+    assert home.three_points_made == 1
+    assert home.offensive_rebounds == 1
+    assert home.points_scored == 3
+    assert home.start_clock == "10:00"
+    assert home.end_clock == "9:20"
+    assert away.free_throw_attempts == 2
+    assert away.free_throws_made == 1
+    assert away.points_scored == 1
+    assert away.start_clock == "9:20"
+    assert away.end_clock == "9:00"

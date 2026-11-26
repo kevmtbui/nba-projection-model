@@ -99,25 +99,24 @@ def test_raw_probabilities_must_lie_in_the_unit_interval(probabilities: list[flo
 def test_sharp_consensus_weights_median_and_trim() -> None:
     books = [
         _fair("pinnacle", [0.60, 0.40]),
-        _fair("circa", [0.62, 0.38]),
-        _fair("bookmaker", [0.58, 0.42]),
-        _fair("betcris", [0.70, 0.30]),
+        _fair("lowvig", [0.62, 0.38]),
+        _fair("betonlineag", [0.58, 0.42]),
         _fair("draftkings", [0.90, 0.10]),
     ]
     weighted = consensus(books, aggregation="weighted")
     assert weighted.used_fallback is False
     assert weighted.aggregation is Aggregation.weighted
-    assert weighted.books == ["pinnacle", "circa", "bookmaker", "betcris"]
-    assert weighted.p_fair[0] == pytest.approx(0.45 * 0.60 + 0.25 * 0.62 + 0.20 * 0.58 + 0.10 * 0.70)
+    assert weighted.books == ["pinnacle", "lowvig", "betonlineag"]
+    assert weighted.p_fair[0] == pytest.approx(0.55 * 0.60 + 0.25 * 0.62 + 0.20 * 0.58)
     assert sum(weighted.p_fair) == pytest.approx(1.0)
 
-    partial = consensus(books[:3], aggregation=Aggregation.weighted)
-    assert partial.books == ["pinnacle", "circa", "bookmaker"]
-    assert partial.p_fair[0] == pytest.approx((0.45 * 0.60 + 0.25 * 0.62 + 0.20 * 0.58) / 0.90)
+    partial = consensus(books[:2], aggregation=Aggregation.weighted)
+    assert partial.books == ["pinnacle", "lowvig"]
+    assert partial.p_fair[0] == pytest.approx((0.55 * 0.60 + 0.25 * 0.62) / 0.80)
 
     med = consensus(books, aggregation="median")
-    assert med.books == ["pinnacle", "circa", "bookmaker", "betcris"]
-    assert med.p_fair[0] == pytest.approx(0.61)
+    assert med.books == ["pinnacle", "lowvig", "betonlineag"]
+    assert med.p_fair[0] == pytest.approx(0.60)
     assert med.used_fallback is False
 
     trimmed = consensus(books, aggregation="trimmed_mean")
@@ -138,8 +137,8 @@ def test_sharp_consensus_weights_median_and_trim() -> None:
 
     three_way = [
         _fair("pinnacle", [0.50, 0.30, 0.20]),
-        _fair("circa", [0.40, 0.40, 0.20]),
-        _fair("bookmaker", [0.45, 0.25, 0.30]),
+        _fair("lowvig", [0.40, 0.40, 0.20]),
+        _fair("betonlineag", [0.45, 0.25, 0.30]),
     ]
     renormalized = consensus(three_way, aggregation="median")
     assert renormalized.p_fair == pytest.approx([0.45 / 0.95, 0.30 / 0.95, 0.20 / 0.95])

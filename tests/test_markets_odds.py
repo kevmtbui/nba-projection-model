@@ -340,7 +340,7 @@ def test_client_requests_featured_and_event_odds() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
         assert params["apiKey"] == "test-key"
-        assert params["regions"] == "us"
+        assert params["regions"] == "us,eu"
         assert params["oddsFormat"] == "american"
         if request.url.path == "/v4/sports/basketball_nba/odds":
             assert params["markets"] == ",".join(FEATURED_MARKETS)

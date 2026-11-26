@@ -56,7 +56,11 @@ def test_same_game_penalty_and_game_cap_leave_a_single_bet():
         ),
     ]
     single = make_edge(game_b, book="caesars", decimal_odds=D, p_win=0.55, p_loss=0.45, p_fair=0.55)
-    slip = size_book(make_book([*legs, single]), bankroll=BANKROLL)
+    slip = size_book(
+        make_book([*legs, single]),
+        bankroll=BANKROLL,
+        config=SizingConfig(bankroll=BANKROLL, max_bets_per_game=None),
+    )
     grouped = {bet.market: bet for bet in slip.bets if bet.game_id == game_a}
     for leg in legs:
         assert grouped[leg.market].stake_pct < size_edge(leg, bankroll=BANKROLL).stake_pct
@@ -103,9 +107,9 @@ def test_comoving_draws_share_one_fractional_budget():
     edge_b = make_edge(
         game_id,
         book="draftkings",
-        market=MarketKey.spreads,
-        side=Side.home,
-        line=-0.5,
+        market=MarketKey.totals,
+        side=Side.over,
+        line=200.5,
         decimal_odds=D,
         p_win=0.55,
         p_loss=0.45,

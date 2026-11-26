@@ -45,12 +45,12 @@ def test_box_score_sorts_by_minutes_and_keeps_every_player() -> None:
     text = format_player_box_scores(simulations, slate, pairs)
 
     assert f"{GAME_ID}  Philadelphia 76ers @ Boston Celtics" in text
-    assert "Minutes" in text and "PTS" in text and "REB" in text
-    assert "AST" in text and "3PM" in text and "PRA" in text
+    assert "MIN" in text and "PTS" in text and "REB" in text
+    assert "AST" in text and "3PM" in text
     home = _rows(text, "Boston Celtics")
     away = _rows(text, "Philadelphia 76ers")
-    assert [name for name, _minutes in home] == [f"M{minutes}" for minutes in (40, 36, 32, 28, 24, 20, 18, 16, 14, 12)]
-    assert [minutes for _name, minutes in home] == [40.0, 36.0, 32.0, 28.0, 24.0, 20.0, 18.0, 16.0, 14.0, 12.0]
+    assert [name for name, _minutes in home] == [f"M{minutes}" for minutes in (40, 36, 32, 28)]
+    assert [minutes for _name, minutes in home] == [40.0, 36.0, 32.0, 28.0]
     assert away == [("Embiid", 35.0)]
     box = game_boxes(simulations, slate, pairs)[0]
     assert [player.player_name for player in top_rotation(box.home.players)] == [
@@ -75,7 +75,7 @@ def test_market_lines_and_whiskers_follow_the_offline_snapshot() -> None:
 def test_charts_write_a_png(tmp_path: Path) -> None:
     slate, simulations, pairs = _hand_slate()
     written = write_projection_charts(simulations, slate=slate, pairs=pairs, root=tmp_path / "reports")
-    assert written == [tmp_path / "reports" / "date=2024-11-20" / f"{GAME_ID}_projections.png"]
+    assert written == [tmp_path / "reports" / "date=2024-11-20" / "slate_projections.png"]
     payload = written[0].read_bytes()
     assert payload.startswith(b"\x89PNG\r\n\x1a\n")
     assert len(payload) > 1000
@@ -129,18 +129,19 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     assert code == 0
     assert captured.err == ""
     output = captured.out
-    assert output.index("bets=") < output.index("Minutes")
+    assert output.index("bets=") < output.index("MIN")
     assert f"{GAME_ID}  Philadelphia 76ers @ Boston Celtics" in output
-    for header in ("Minutes", "PTS", "REB", "AST", "3PM", "PRA"):
+    for header in ("MIN", "PTS", "REB", "AST", "3PM"):
         assert header in output
-    for team, names in (("Boston Celtics", ("Tatum", "Brown", "White")), ("Philadelphia 76ers", ("Embiid", "Maxey", "George"))):
+    assert "George" not in output
+    for team, names in (("Boston Celtics", ("Tatum", "Brown", "White")), ("Philadelphia 76ers", ("Embiid", "Maxey"))):
         rows = _rows(output, team)
         assert [name for name, _minutes in rows] == list(names)
         minutes = [value for _name, value in rows]
         assert minutes == sorted(minutes, reverse=True)
         assert minutes[0] > minutes[-1]
 
-    chart = reports / "date=2024-11-20" / f"{GAME_ID}_projections.png"
+    chart = reports / "date=2024-11-20" / "slate_projections.png"
     assert f"chart={chart}" in output
     assert chart.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert len(seen) == 1
@@ -150,7 +151,7 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     assert b"payload_json" in body
     assert b"Slate 2024-11-20" in body
     assert b"$10,000.00" in body
-    assert f"{GAME_ID}_projections.png".encode() in body
+    assert b"slate_projections.png" in body
     assert b"\x89PNG" in body
     assert b'name="files[0]"' in body
 
@@ -202,7 +203,7 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     assert private.headers["content-type"].startswith("multipart/form-data")
     assert b"Slate 2024-11-20" in private.content
     assert b"$10,000.00" in private.content
-    assert f"{GAME_ID}_projections.png".encode() in private.content
+    assert b"slate_projections.png" in private.content
     assert b"\x89PNG" in private.content
     assert public.headers["content-type"].startswith("application/json")
     assert "NBA Model Picks — 2024-11-20".encode() in public.content
@@ -210,7 +211,7 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     assert b"$" not in public.content
     assert b"10,000" not in public.content
     assert b"\x89PNG" not in public.content
-    assert f"{GAME_ID}_projections.png".encode() not in public.content
+    assert b"slate_projections.png" not in public.content
 
     monkeypatch.delenv("DISCORD_PICKS_WEBHOOK_URL")
     seen.clear()

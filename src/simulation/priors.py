@@ -1,11 +1,14 @@
 """Pre-tip player rates and league shrinkage targets.
 
-History is ``game_date < target_date`` inside the matchup season. A missing
-injury path leaves every prior player active.
+History is ``game_date < target_date``. When the slate season already has
+games, per-minute rates blend that form with the previous two seasons.
+A missing injury path leaves every prior player active. Vacated usage is
+temperature-smoothed across the active rotation and capped at 36%.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
@@ -15,14 +18,17 @@ import polars as pl
 from src.features.config import (
     FEATURE_SEASON_TYPES,
     OLIVER_FTA_WEIGHT,
-    ROTATION_MINUTES,
-    USAGE_REDIST_GAMMA,
+    TS_QUAD,
+    TS_SLOPE,
 )
 from src.features.io import competitive_mask, latest_available_season, scan_history
 from src.features.prep import team_game_spine
-from src.features.schema import MatchupVector
+from src.features.schema import MatchupVector, TeamSide
 from src.simulation.config import (
+    FORM_PRIOR_GAMES,
     LEAGUE_EFG,
+    PTS_PER_MIN_PRIOR,
+    PTS_PER_MIN_PRIOR_MINUTES,
     LEAGUE_FG3_PCT,
     LEAGUE_FOUL_RATE,
     LEAGUE_FTR,
@@ -31,12 +37,18 @@ from src.simulation.config import (
     LEAGUE_OREB,
     LEAGUE_PACE,
     LEAGUE_PPP,
+    PPP_BASELINE_MAX,
+    PPP_BASELINE_MIN,
     LEAGUE_PTS_PER_OREB,
     LEAGUE_THREE_PAR,
     LEAGUE_TOV,
+    LEAGUE_TS,
     PACE_SIGMA_PRIOR,
     ROTATION_LIMIT,
     STARTER_SHARE,
+    TS_FACTOR_FLOOR,
+    USAGE_CAP,
+    USAGE_REDIST_TEMPERATURE,
 )
 from src.storage import ParquetLake
 
@@ -74,6 +86,21 @@ _PLAYER_SCHEMA: dict[str, pl.DataType] = {
     "fouls_per_min": pl.Float64,
     "starter_share": pl.Float64,
     "is_starter": pl.Boolean,
+}
+
+_RATE_COLUMNS = (
+    "pts_per_min",
+    "reb_per_min",
+    "ast_per_min",
+    "fg3m_per_min",
+    "fouls_per_min",
+)
+
+# usage_base is the share before injury redistribution. ts_factor scales points.
+_ROTATION_SCHEMA: dict[str, pl.DataType] = {
+    **_PLAYER_SCHEMA,
+    "usage_base": pl.Float64,
+    "ts_factor": pl.Float64,
 }
 
 _POSSESSION_SUMS = (
@@ -145,7 +172,7 @@ def baseline_from_frames(
 ) -> LeagueBaseline:
     """Replace a constant only when its denominator is positive."""
     baseline = fallback_baseline()
-    updates = _possession_baseline(possessions)
+    updates = _possession_baseline(possessions, games, target_date)
     fouls = _foul_rate(boxscores, updates.get("possessions"))
     if fouls is not None:
         updates["foul_rate"] = fouls
@@ -196,13 +223,17 @@ def build_player_priors(
     """Top 10 by minutes per team, after dropping players listed Out.
 
     Usage is Oliver volume over the team total, then renormalized onto the
-    kept rotation. Omitted shares move to teammates at or above 15 MPG with
-    weights ``usage ** 1.3``.
+    kept rotation. Omitted shares move to every kept player with a softmax
+    on usage (temperature ``USAGE_REDIST_TEMPERATURE``). No share stays
+    above ``USAGE_CAP`` when the rotation is large enough to absorb it.
+    Usage above that player's pre-redistribution baseline decays true
+    shooting, stored on ``ts_factor``.
 
     A season with no pre-tip rows uses the latest season those teams do have.
-    ``roster`` keeps only active players, reattaches a traded player's most
-    recent rates under the new team, and gives a player with no rows the
-    league-average bench line.
+    When the requested season does have rows, rates blend those games with
+    the previous two seasons at ``FORM_PRIOR_GAMES``. ``roster`` keeps only
+    active players, reattaches a traded player's most recent rates under the
+    new team, and gives a player with no rows the league-average bench line.
     """
     teams = tuple(int(team_id) for team_id in team_ids)
     source = _resolve_team_season(boxscores, season, target_date, teams)
@@ -212,6 +243,7 @@ def build_player_priors(
         target_date=target_date,
         team_ids=teams,
     )
+    current_keys = _player_keys(totals) if source == season else set()
     totals = _fill_missing_teams(
         boxscores,
         totals,
@@ -230,6 +262,17 @@ def build_player_priors(
         )
     if totals.is_empty():
         return empty_players()
+    history_minutes: dict[int, float] = {}
+    if current_keys:
+        totals, history_minutes = _blend_with_history(
+            boxscores,
+            totals,
+            season=season,
+            target_date=target_date,
+            team_ids=teams,
+            only_keys=current_keys,
+        )
+    totals = _shrink_pts_per_min(totals, history_minutes)
     return cap_rotation(_mark_outs(totals, _out_players(_read_reference(injuries), target_date)))
 
 
@@ -247,7 +290,7 @@ def cap_rotation(players: pl.DataFrame, *, limit: int = ROTATION_LIMIT) -> pl.Da
         kept.extend(_allocate_team(list(team.iter_rows(named=True)), limit))
     if not kept:
         return empty_players()
-    return pl.DataFrame(kept, schema=_PLAYER_SCHEMA).sort(
+    return pl.DataFrame(kept, schema=_ROTATION_SCHEMA).sort(
         ["team_id", "minutes", "player_id"],
         descending=[False, True, False],
     )
@@ -585,52 +628,398 @@ def _allocate_team(rows: list[dict[str, object]], limit: int) -> list[dict[str, 
     kept = active[:limit]
     if not kept:
         return []
+    for row in kept:
+        if _missing_number(row.get("usage_base")):
+            row["usage_base"] = float(row["usage"])
     kept_ids = {int(row["player_id"]) for row in kept}
     lost = sum(float(row["usage"]) for row in rows if int(row["player_id"]) not in kept_ids)
-    absorbers = [
-        row
-        for row in kept
-        if float(row["mpg"]) >= ROTATION_MINUTES and float(row["usage"]) > 0.0
-    ]
-    if lost > 0.0 and absorbers:
-        weight = sum(float(row["usage"]) ** USAGE_REDIST_GAMMA for row in absorbers)
-        for row in absorbers:
-            share = float(row["usage"])
-            row["usage"] = share + lost * (share**USAGE_REDIST_GAMMA) / weight
-    elif lost > 0.0:
-        _renorm_without_absorbers(kept, lost)
-    total = sum(float(row["usage"]) for row in kept)
-    if total <= 0.0:
-        share = 1.0 / len(kept)
-        for row in kept:
-            row["usage"] = share
-    elif abs(total - 1.0) > 1e-12:
-        for row in kept:
-            row["usage"] = float(row["usage"]) / total
+    if lost > 0.0:
+        _spread_usage(kept, lost)
+    _renormalize_usage(kept)
+    _cap_usage(kept, USAGE_CAP)
     for row in kept:
+        row["ts_factor"] = _efficiency_factor(float(row["usage_base"]), float(row["usage"]))
         row.pop("is_out", None)
     return kept
 
 
-def _renorm_without_absorbers(kept: list[dict[str, object]], lost: float) -> None:
-    base = sum(float(row["usage"]) for row in kept)
-    if base > 0.0:
-        scale = (base + lost) / base
-        for row in kept:
-            row["usage"] = float(row["usage"]) * scale
+def _spread_usage(kept: list[dict[str, object]], lost: float) -> None:
+    """Softmax share of ``lost`` usage. Every kept player can absorb some."""
+    weights = _temperature_weights([float(row["usage"]) for row in kept])
+    for row, weight in zip(kept, weights, strict=True):
+        row["usage"] = float(row["usage"]) + lost * weight
+
+
+def _cap_usage(rows: list[dict[str, object]], cap: float) -> None:
+    """Clip shares above ``cap`` and temperature-spread the excess.
+
+    Two players cannot both sit at or below 36% and still sum to 1, so the
+    cap waits until the rotation is large enough to hold it.
+    """
+    if not rows or len(rows) * cap < 1.0 - 1e-9:
         return
-    share = lost / len(kept)
-    for row in kept:
-        row["usage"] = share
+    for _step in range(len(rows) + 3):
+        over = [row for row in rows if float(row["usage"]) > cap + 1e-10]
+        if not over:
+            return
+        free = [row for row in rows if float(row["usage"]) < cap - 1e-10]
+        excess = sum(float(row["usage"]) - cap for row in over)
+        for row in over:
+            row["usage"] = cap
+        if not free or excess <= 1e-12:
+            return
+        weights = _temperature_weights([float(row["usage"]) for row in free])
+        for row, weight in zip(free, weights, strict=True):
+            row["usage"] = float(row["usage"]) + excess * weight
 
 
-def _possession_baseline(possessions: pl.DataFrame) -> dict[str, float]:
+def _renormalize_usage(rows: list[dict[str, object]]) -> None:
+    total = sum(float(row["usage"]) for row in rows)
+    if total <= 0.0:
+        share = 1.0 / len(rows)
+        for row in rows:
+            row["usage"] = share
+        return
+    if abs(total - 1.0) <= 1e-12:
+        return
+    for row in rows:
+        row["usage"] = float(row["usage"]) / total
+
+
+def _temperature_weights(usages: list[float]) -> list[float]:
+    if not usages:
+        return []
+    scaled = [math.exp(max(usage, 0.0) / USAGE_REDIST_TEMPERATURE) for usage in usages]
+    total = sum(scaled)
+    if total <= 0.0:
+        share = 1.0 / len(usages)
+        return [share] * len(usages)
+    return [weight / total for weight in scaled]
+
+
+def _efficiency_factor(baseline: float, usage: float) -> float:
+    """Modest TS% decay once usage rises above the player's own baseline."""
+    delta = max(0.0, usage - baseline)
+    if delta <= 0.0 or LEAGUE_TS <= 0.0:
+        return 1.0
+    delta_ts = TS_SLOPE * delta + TS_QUAD * delta * delta
+    factor = 1.0 + delta_ts / LEAGUE_TS
+    return min(1.0, max(TS_FACTOR_FLOOR, factor))
+
+
+def _missing_number(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return True
+    return not math.isfinite(number)
+
+
+def _player_keys(players: pl.DataFrame) -> set[tuple[int, int]]:
+    if players.is_empty():
+        return set()
+    return {
+        (int(team), int(player))
+        for team, player in players.select("team_id", "player_id").iter_rows()
+    }
+
+
+def _blend_with_history(
+    boxscores: pl.DataFrame | pl.LazyFrame,
+    totals: pl.DataFrame,
+    *,
+    season: str,
+    target_date: date,
+    team_ids: tuple[int, ...],
+    only_keys: set[tuple[int, int]],
+) -> tuple[pl.DataFrame, dict[int, float]]:
+    """Pull current-season rates toward the previous two seasons.
+
+    ``FORM_PRIOR_GAMES`` of history ties one current game. Players who are
+    only on the roster from an older season are left alone. The minute map
+    is the history sample behind a blended rate, used by the scoring-rate prior.
+    """
+    if totals.is_empty() or not only_keys:
+        return totals, {}
+    present = _seasons_present(boxscores, target_date, team_ids)
+    earlier = [
+        label
+        for label in sorted(present, key=_season_start_year)
+        if _season_start_year(label) < _season_start_year(season)
+    ][-2:]
+    if not earlier:
+        return totals, {}
+    history = empty_players()
+    for label in earlier:
+        history = _concat_players(
+            history,
+            _player_totals(
+                boxscores,
+                season=label,
+                target_date=target_date,
+                team_ids=team_ids,
+            ),
+        )
+    if history.is_empty():
+        return totals, {}
+    prior, prior_minutes = _minute_weighted(history)
+    blended: list[dict[str, object]] = []
+    changed: set[int] = set()
+    carried: dict[int, float] = {}
+    for row in totals.iter_rows(named=True):
+        key = (int(row["team_id"]), int(row["player_id"]))
+        player_id = int(row["player_id"])
+        slot = prior.get(player_id)
+        games = float(row["games"] or 0.0)
+        if key not in only_keys or slot is None or games <= 0.0:
+            blended.append(dict(row))
+            continue
+        updated = dict(row)
+        for column in _RATE_COLUMNS:
+            updated[column] = _blend_value(float(row[column] or 0.0), slot[column], games)
+        updated["usage"] = _blend_value(float(row["usage"] or 0.0), slot["usage"], games)
+        blended.append(updated)
+        changed.add(int(row["team_id"]))
+        carried[player_id] = prior_minutes.get(player_id, 0.0)
+    if not changed:
+        return totals, {}
+    _renormalize_teams(blended, changed)
+    return pl.DataFrame(blended, schema=_PLAYER_SCHEMA), carried
+
+
+def blend_team_form(matchup: MatchupVector, boxscores: pl.DataFrame) -> MatchupVector:
+    """Scale each side's eFG toward a current-season / multi-season blend.
+
+    Opening night, and a slate season with no made field goals yet, keeps the
+    matchup the feature pass already built. Hats move with raw eFG so the
+    opponent adjustment stays in the level.
+    """
+    if boxscores.is_empty() or "fga" not in boxscores.columns or "fgm" not in boxscores.columns:
+        return matchup
+    sample = _team_shooting(boxscores, (matchup.home_team_id, matchup.away_team_id))
+    if sample.is_empty():
+        return matchup
+    home = _blend_side_shooting(matchup.home, matchup.home_team_id, matchup.season, sample)
+    away = _blend_side_shooting(matchup.away, matchup.away_team_id, matchup.season, sample)
+    if home is matchup.home and away is matchup.away:
+        return matchup
+    return matchup.model_copy(update={"home": home, "away": away})
+
+
+def _blend_side_shooting(
+    side: TeamSide,
+    team_id: int,
+    season: str,
+    sample: pl.DataFrame,
+) -> TeamSide:
+    current = _shooting_row(sample, team_id, season)
+    if current is None or current["games"] <= 0.0 or current["fga"] <= 0.0:
+        return side
+    history = _history_shooting(sample, team_id, season)
+    if history is None or history["fga"] <= 0.0:
+        return side
+    blended = _blend_value(current["efg"], history["efg"], current["games"])
+    if current["efg"] <= 1e-6:
+        return side
+    scale = blended / current["efg"]
+    if abs(scale - 1.0) <= 1e-6:
+        return side
+    updates: dict[str, float] = {}
+    for name in ("efg", "efg_hat_pg", "efg_hat_sg", "efg_hat_wing", "efg_hat_big"):
+        value = getattr(side, name)
+        if value is None:
+            continue
+        updates[name] = min(max(float(value) * scale, 0.42), 0.68)
+    if "efg" not in updates:
+        updates["efg"] = min(max(blended, 0.42), 0.68)
+    if not updates:
+        return side
+    return side.model_copy(update=updates)
+
+
+def _team_shooting(boxscores: pl.DataFrame, team_ids: tuple[int, int]) -> pl.DataFrame:
+    frame = boxscores
+    if "minutes" in frame.columns:
+        frame = frame.filter(pl.col("minutes").cast(pl.Float64, strict=False).fill_null(0.0) > 0)
+    needed = {"season", "team_id", "fga", "fgm", "fg3m", "game_id"}
+    if not needed <= set(frame.columns) or frame.is_empty():
+        return pl.DataFrame()
+    return (
+        frame.with_columns(
+            pl.col("season").cast(pl.String),
+            pl.col("team_id").cast(pl.Int64),
+            pl.col("fga").cast(pl.Float64, strict=False).fill_null(0.0),
+            pl.col("fgm").cast(pl.Float64, strict=False).fill_null(0.0),
+            pl.col("fg3m").cast(pl.Float64, strict=False).fill_null(0.0),
+            pl.col("game_id").cast(pl.String),
+        )
+        .filter(pl.col("team_id").is_in(list(team_ids)) & (pl.col("fga") > 0))
+        .group_by("season", "team_id")
+        .agg(
+            pl.col("fga").sum().alias("fga"),
+            pl.col("fgm").sum().alias("fgm"),
+            pl.col("fg3m").sum().alias("fg3m"),
+            pl.col("game_id").n_unique().alias("games"),
+        )
+        .with_columns(((pl.col("fgm") + 0.5 * pl.col("fg3m")) / pl.col("fga")).alias("efg"))
+    )
+
+
+def _shooting_row(sample: pl.DataFrame, team_id: int, season: str) -> dict[str, float] | None:
+    matched = sample.filter((pl.col("team_id") == team_id) & (pl.col("season") == season))
+    if matched.is_empty():
+        return None
+    row = matched.row(0, named=True)
+    return {
+        "fga": float(row["fga"]),
+        "efg": float(row["efg"]),
+        "games": float(row["games"]),
+    }
+
+
+def _history_shooting(sample: pl.DataFrame, team_id: int, season: str) -> dict[str, float] | None:
+    rows = [
+        row
+        for row in sample.filter(pl.col("team_id") == team_id).iter_rows(named=True)
+        if _season_start_year(str(row["season"])) < _season_start_year(season)
+    ]
+    rows.sort(key=lambda row: _season_start_year(str(row["season"])))
+    rows = rows[-2:]
+    fga = sum(float(row["fga"]) for row in rows)
+    if fga <= 0.0:
+        return None
+    made = sum(float(row["fgm"]) + 0.5 * float(row["fg3m"]) for row in rows)
+    return {"fga": fga, "efg": made / fga}
+
+
+def _shrink_pts_per_min(players: pl.DataFrame, history_minutes: dict[int, float]) -> pl.DataFrame:
+    """Regress points per minute toward a rotation rate with a 220-minute prior.
+
+    Current minutes plus any prior-season minutes already blended into the
+    rate are the sample. A rookie with about 60 minutes and no prior season
+    is still ~79% of the way back to 0.45 points per minute. A multi-season
+    star keeps the rate the minutes already earned.
+    """
+    if players.is_empty():
+        return players
+    rows: list[dict[str, object]] = []
+    for row in players.iter_rows(named=True):
+        updated = dict(row)
+        sample = max(float(row["minutes"] or 0.0), 0.0)
+        sample += max(float(history_minutes.get(int(row["player_id"]), 0.0)), 0.0)
+        updated["pts_per_min"] = _bayes_pts_per_min(float(row["pts_per_min"] or 0.0), sample)
+        rows.append(updated)
+    return pl.DataFrame(rows, schema=_PLAYER_SCHEMA)
+
+
+def _bayes_pts_per_min(rate: float, minutes: float) -> float:
+    sample = max(float(minutes), 0.0)
+    prior_minutes = PTS_PER_MIN_PRIOR_MINUTES
+    return (sample * rate + prior_minutes * PTS_PER_MIN_PRIOR) / (sample + prior_minutes)
+
+
+def _minute_weighted(history: pl.DataFrame) -> tuple[dict[int, dict[str, float]], dict[int, float]]:
+    totals: dict[int, dict[str, float]] = {}
+    for row in history.iter_rows(named=True):
+        minutes = max(float(row["minutes"] or 0.0), 0.0)
+        if minutes <= 0.0:
+            continue
+        slot = totals.setdefault(
+            int(row["player_id"]),
+            {"minutes": 0.0, "usage": 0.0, **{column: 0.0 for column in _RATE_COLUMNS}},
+        )
+        slot["minutes"] += minutes
+        slot["usage"] += minutes * float(row["usage"] or 0.0)
+        for column in _RATE_COLUMNS:
+            slot[column] += minutes * float(row[column] or 0.0)
+    averaged: dict[int, dict[str, float]] = {}
+    minutes_by_player: dict[int, float] = {}
+    for player_id, slot in totals.items():
+        minutes = slot["minutes"]
+        averaged[player_id] = {
+            "usage": slot["usage"] / minutes,
+            **{column: slot[column] / minutes for column in _RATE_COLUMNS},
+        }
+        minutes_by_player[player_id] = minutes
+    return averaged, minutes_by_player
+
+
+def _renormalize_teams(rows: list[dict[str, object]], teams: set[int]) -> None:
+    for team_id in teams:
+        side = [row for row in rows if int(row["team_id"]) == team_id]
+        _renormalize_usage(side)
+
+
+def _blend_value(current: float, history: float, games: float) -> float:
+    return (games * current + FORM_PRIOR_GAMES * history) / (games + FORM_PRIOR_GAMES)
+
+
+def _season_start_year(season: str) -> int:
+    try:
+        return int(str(season)[:4])
+    except ValueError:
+        return -1
+
+
+def _team_game_possessions(
+    frame: pl.DataFrame,
+    games: pl.DataFrame | None,
+    target_date: date | None,
+) -> pl.DataFrame:
+    """Possessions whose offense is a team that actually played that game.
+
+    Uncleaned play-by-play rows share the possession table but do not join a
+    team-game. Counting them as trips drags league PPP toward ~1.05. With no
+    game list, the frame is already the only sample and is returned as-is.
+    """
+    if games is None or games.is_empty() or frame.is_empty():
+        return frame
+    if not {"game_id", "home_team_id", "away_team_id"} <= set(games.columns):
+        return frame
+    if not {"game_id", "offense_team_id"} <= set(frame.columns):
+        return frame
+    schedule = games
+    if target_date is not None and "game_date" in games.columns:
+        schedule = schedule.with_columns(pl.col("game_date").cast(pl.Date)).filter(
+            pl.col("game_date") < target_date
+        )
+    if schedule.is_empty():
+        return frame
+    roster = pl.concat(
+        [
+            schedule.select(
+                pl.col("game_id").cast(pl.String),
+                pl.col("home_team_id").cast(pl.Int64).alias("offense_team_id"),
+            ),
+            schedule.select(
+                pl.col("game_id").cast(pl.String),
+                pl.col("away_team_id").cast(pl.Int64).alias("offense_team_id"),
+            ),
+        ],
+        how="vertical",
+    ).unique()
+    return (
+        frame.with_columns(
+            pl.col("game_id").cast(pl.String),
+            pl.col("offense_team_id").cast(pl.Int64, strict=False),
+        ).join(roster, on=["game_id", "offense_team_id"], how="semi")
+    )
+
+
+def _possession_baseline(
+    possessions: pl.DataFrame,
+    games: pl.DataFrame | None = None,
+    target_date: date | None = None,
+) -> dict[str, float]:
     if possessions.is_empty():
         return {}
     frame = possessions
     names = frame.columns
     if {"is_garbage_time", "is_low_leverage"} <= set(names):
         frame = frame.filter(competitive_mask())
+    frame = _team_game_possessions(frame, games, target_date)
     if frame.is_empty() or not set(_POSSESSION_SUMS) <= set(frame.columns):
         return {}
     totals = frame.select(
@@ -644,7 +1033,12 @@ def _possession_baseline(possessions: pl.DataFrame) -> dict[str, float]:
     fta = float(totals["free_throw_attempts"])
     tov = float(totals["turnovers"])
     misses = fga - float(totals["field_goals_made"])
-    updates: dict[str, float] = {"possessions": n, "ppp": float(totals["points_scored"]) / n}
+    # Row count is the possession denominator only after junk play-by-play
+    # rows have been dropped. The result is still held to the modern NBA band
+    # so a dirty dump cannot publish a ~1.05 league prior.
+    ppp = float(totals["points_scored"]) / n
+    ppp = min(max(ppp, PPP_BASELINE_MIN), PPP_BASELINE_MAX)
+    updates: dict[str, float] = {"possessions": n, "ppp": ppp}
     _put(updates, "efg", float(totals["field_goals_made"]) + 0.5 * float(totals["three_points_made"]), fga)
     _put(updates, "tov_pct", tov, fga + OLIVER_FTA_WEIGHT * fta + tov)
     if misses > 0.0:

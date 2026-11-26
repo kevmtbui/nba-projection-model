@@ -169,7 +169,7 @@ def test_even_money_ev_is_five_percent() -> None:
         fair = devig(EVEN, method, book="pinnacle")
         assert fair.p_fair == [0.5, 0.5]
         assert sum(fair.p_fair) == 1.0
-        board = filter_edges(simulation, [pair], method=method)
+        board = filter_edges(simulation, [pair], method=method, market_blend=0.0)
         assert len(board.edges) == 1
         edge = board.edges[0]
         assert edge.side is Side.home
@@ -243,8 +243,8 @@ def test_offline_slate_prices_ontario_books_off_the_sharp_consensus(monkeypatch:
         sharp[key] = fair
 
     slate = _slate()
-    board = filter_edges(slate, pairs, books=ONTARIO_BOOKS)
-    opened = filter_edges(slate, pairs)
+    board = filter_edges(slate, pairs, books=ONTARIO_BOOKS, market_blend=0.0)
+    opened = filter_edges(slate, pairs, market_blend=0.0)
     assert board.target_date == TIP
     assert board.method is DevigMethod.multiplicative
     assert board.edges

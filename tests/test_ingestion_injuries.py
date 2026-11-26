@@ -212,7 +212,7 @@ def test_offline_run_fetches_injuries_only_from_an_explicit_path(
     assert main(offline) == 0
     healthy = capsys.readouterr().out.split("bets=", 1)[1]
     assert "Jayson Tatum" in healthy
-    assert "Zzyzx Fallback Jr." in healthy
+    assert "Derrick White" in healthy
 
     path = ingest_injuries(TIP, lake=lake, root=tmp_path / "injuries", report=_slate_report())
     capsys.readouterr()

@@ -10,7 +10,7 @@ import pytest
 
 from src.features.schema import MatchupSlate, MatchupVector
 from src.simulation import prepare_game, run_game, simulate_matchup, simulate_slate, summarize
-from src.simulation.config import PACE_MAX, PACE_MIN, PPP_MAX, PPP_MIN, QUANTILE_GRID
+from src.simulation.config import LEAGUE_ORTG, PACE_MAX, PACE_MIN, PPP_MAX, PPP_MIN, QUANTILE_GRID
 from src.simulation.engine import GameDraws
 from src.simulation.players import PlayerDraws
 from src.simulation.scoring import ScoringDraws
@@ -81,8 +81,8 @@ def test_run_game_and_summarize_meet_the_phase_contract() -> None:
     assert PACE_MIN <= params.pace_mu <= PACE_MAX
     assert PPP_MIN <= params.home.ppp <= PPP_MAX
     assert PPP_MIN <= params.away.ppp <= PPP_MAX
-    assert params.home.ortg == pytest.approx(110.0)
-    assert params.away.ortg == pytest.approx(110.0)
+    assert params.home.ortg == pytest.approx(LEAGUE_ORTG)
+    assert params.away.ortg == pytest.approx(LEAGUE_ORTG)
 
     summarize(run_game(params, n_sims=64, seed=0))
     started = time.perf_counter()
@@ -100,6 +100,7 @@ def test_run_game_and_summarize_meet_the_phase_contract() -> None:
     expected_away = float(draws.scoring.away_poss.mean() * params.away.ortg / 100.0)
     assert sim.margin.mean == pytest.approx(expected_home - expected_away, abs=1.0)
     assert sim.total.mean == pytest.approx(expected_home + expected_away, abs=1.0)
+    assert 224.0 <= sim.total.mean <= 230.0
     assert sim.home_total.mean == pytest.approx(expected_home, abs=1.0)
     assert sim.away_total.mean == pytest.approx(expected_away, abs=1.0)
     assert sim.players == []

@@ -7,7 +7,7 @@ from typing import Literal
 import numpy as np
 import pytest
 
-from src.markets.config import ONTARIO_BOOKS
+from src.markets.config import MARKET_BLEND, ONTARIO_BOOKS
 from src.markets.devig import consensus, devig
 from src.markets.ev import filter_edges, outcome_probabilities
 from src.markets.odds import american_to_decimal, implied_from_american, normalize, parse_snapshot
@@ -353,7 +353,7 @@ def test_player_props_use_draws_or_quantile_grid() -> None:
     assert priced is not None
     assert priced.source is ProbabilitySource.draws
     assert (priced.p_win, priced.p_push, priced.p_loss) == pytest.approx((0.75, 0.25, 0.0))
-    board = filter_edges(simulation, [on_draws], draws=draws)
+    board = filter_edges(simulation, [on_draws], draws=draws, market_blend=0.0)
     assert len(board.edges) == 1
     assert board.edges[0].side is Side.over
     assert board.edges[0].source is ProbabilitySource.draws
@@ -372,8 +372,17 @@ def test_player_props_use_draws_or_quantile_grid() -> None:
     assert made.p_push == 0.0
 
 
+def test_market_blend_shrinks_a_large_edge_into_the_pre_tip_band() -> None:
+    board = filter_edges(_game(home_win=0.90, away_win=0.10), [_h2h(-110, -110)])
+    assert len(board.edges) == 1
+    edge = board.edges[0]
+    assert edge.p_fair == pytest.approx(0.5)
+    assert edge.p_win == pytest.approx(0.5 + (1.0 - MARKET_BLEND) * 0.40)
+    assert 0.01 <= edge.edge <= 0.10
+
+
 def test_even_money_edge_is_five_percent() -> None:
-    board = filter_edges(_game(), [_h2h(-110, -110)])
+    board = filter_edges(_game(), [_h2h(-110, -110)], market_blend=0.0)
     assert len(board.edges) == 1
     edge = board.edges[0]
     assert edge.book == "pinnacle"
@@ -386,6 +395,7 @@ def test_even_money_edge_is_five_percent() -> None:
 
 def test_ontario_books_keep_sharp_prices_out_of_the_card() -> None:
     assert "fanduel" in ONTARIO_BOOKS
+    assert "betrivers" in ONTARIO_BOOKS
     assert "pinnacle" not in ONTARIO_BOOKS
     payload = [
         {
@@ -407,7 +417,7 @@ def test_ontario_books_keep_sharp_prices_out_of_the_card() -> None:
                     ],
                 },
                 {
-                    "key": "circa",
+                    "key": "lowvig",
                     "markets": [
                         {
                             "key": "h2h",
@@ -438,11 +448,34 @@ def test_ontario_books_keep_sharp_prices_out_of_the_card() -> None:
     open_board = filter_edges(simulation, pairs)
     ontario = filter_edges(simulation, pairs, books=ONTARIO_BOOKS)
     fair = consensus([devig([outcome.p_raw for outcome in pair.outcomes], book=pair.book) for pair in pairs])
-    assert set(fair.books) == {"pinnacle", "circa"}
+    assert set(fair.books) == {"pinnacle", "lowvig"}
     assert "pinnacle" in {edge.book for edge in open_board.edges}
     assert {edge.book for edge in ontario.edges} == {"fanduel"}
     home = next(edge for edge in ontario.edges if edge.side is Side.home)
     assert home.p_fair == pytest.approx(fair.p_fair[0])
     own = devig([outcome.p_raw for outcome in pairs[-1].outcomes], book="fanduel")
     assert home.p_fair != pytest.approx(own.p_fair[0])
+    assert home.ev > 0.0
+
+
+def test_retail_books_are_devigged_when_no_sharp_book_quoted() -> None:
+    pairs = [
+        _h2h(-200, 170, book="draftkings"),
+        _h2h(-110, -110, book="fanduel"),
+        _h2h(150, -170, book="betrivers"),
+    ]
+    board = filter_edges(
+        _game(home_win=0.70, away_win=0.30),
+        pairs,
+        books=ONTARIO_BOOKS,
+        market_blend=0.0,
+    )
+    assert board.edges
+    priced = [devig([outcome.p_raw for outcome in pair.outcomes], book=pair.book) for pair in pairs]
+    mean = consensus(priced, weights={book.book: 1.0 for book in priced})
+    median = consensus(priced)
+    assert mean.p_fair[0] != pytest.approx(median.p_fair[0])
+    assert mean.books == ["draftkings", "fanduel", "betrivers"]
+    home = next(edge for edge in board.edges if edge.book == "draftkings" and edge.side is Side.home)
+    assert home.p_fair == pytest.approx(mean.p_fair[0])
     assert home.ev > 0.0

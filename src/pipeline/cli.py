@@ -43,7 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
     run.add_argument("--show-players", action="store_true", help="Print simulated player box scores")
-    run.add_argument("--charts", action="store_true", help="Write a projection PNG for each game")
+    run.add_argument(
+        "--charts",
+        action="store_true",
+        help="Write slate_projections.png and, when the slip has bets, slate_edges.png",
+    )
     run.add_argument("--reports", type=Path, default=None, help="Chart root. Default: data/reports")
     _discord_args(run)
 
@@ -85,13 +89,15 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
                 print()
                 print(table)
         chart_paths: list[Path] = []
-        if args.charts:
+        has_games = priced.slate is not None and bool(priced.slate.games)
+        if args.charts and has_games:
             from src.pipeline.charts import write_projection_charts
 
             chart_paths = write_projection_charts(
                 priced.simulations,
                 slate=priced.slate,
                 pairs=priced.pairs,
+                bets=priced.slip.bets,
                 root=args.reports if args.reports is not None else REPORTS_DIR,
             )
             if chart_paths:

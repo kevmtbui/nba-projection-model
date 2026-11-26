@@ -4,9 +4,10 @@
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
 A message holds at most 10 embeds and 6,000 characters. HTTP 429 waits
 ``retry_after`` seconds, then tries again. The tracking post includes one
-embed per simulated game (score, spread, draw win rates, and the top-five
-minute ranges) even when the slip has no bets. PNG attachments ride along
-as ``multipart/form-data`` on that same post, ten files at a time.
+embed per simulated game (score, spread, draw win rates, and the top four
+players at 20 minutes or more) even when the slip has no bets. Chart
+attachments ride along as ``multipart/form-data`` on that same post: one
+slate overview, and an edge chart when the slip has bets.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts a second,
 unit-sized card there when the slip has at least one bet. An empty slip
@@ -32,7 +33,7 @@ import httpx
 
 from src.features.schema import MatchupSlate
 from src.markets.schema import MarketKey, MarketPair, Side
-from src.pipeline.boxscore import PlayerAverage, game_boxes
+from src.pipeline.boxscore import PlayerAverage, compact_player_line, display_rotation, game_boxes
 from src.pipeline.schema import LedgerReport
 from src.simulation.schema import GameSimulation, SlateSimulation
 from src.sizing.schema import BetRecommendation, BetSlip
@@ -47,7 +48,6 @@ _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
 _MAX_FIELD = 1024
 _MAX_FILES = 10
-_TOP_PLAYERS = 5
 _NAME_WIDTH = 22
 _ATTEMPTS = 3
 _COLOR = 0x2F6F4E
@@ -85,8 +85,8 @@ def projection_embeds(
 
     Win rates are the draw frequencies stored on the margin distribution
     (``summarize`` counts them off ``GameDraws``). Each team field is a
-    monospace block of the five highest-minute players and stays within
-    Discord's 1,024-character field cap.
+    monospace block of the four highest-minute players at 20 minutes or
+    more, and stays within Discord's 1,024-character field cap.
     """
     if simulations is None or not simulations.games:
         return []
@@ -177,11 +177,13 @@ def picks_embeds(
 ) -> list[dict[str, Any]]:
     """Member card. Stakes are units (1u = 1% of bankroll), not dollars.
 
-    More than 20 bets continue on the next embed. A long field value starts
-    a new embed before the 6,000-character message budget.
+    One field is one game: the matchup, the sim score once, then a bullet per
+    pick with the best book and the next-best prices. A game that does not fit
+    in 1,024 characters continues in the next field. A message that does not
+    fit in 6,000 characters continues in the next embed.
     """
     cards = _game_cards(pairs, simulations)
-    fields = [_pick_field(bet, cards.get(bet.game_id, _GameCard()), pairs) for bet in slip.bets]
+    fields = _slate_fields(slip, cards, pairs)
     title = _picks_title(slip)
     summary = _picks_summary(slip)
     chunks = _chunk_picks(title, summary, fields)
@@ -338,37 +340,12 @@ def _projection_summary(game: GameSimulation, away: str, home: str) -> str:
 
 
 def _player_field(label: str, players: Sequence[PlayerAverage]) -> dict[str, Any] | None:
-    shown = list(players[:_TOP_PLAYERS])
+    shown = list(display_rotation(players))
     if not shown:
         return None
     width = min(_NAME_WIDTH, max(len(player.player_name) for player in shown))
-    lines = [_player_line(player, width) for player in shown]
+    lines = [compact_player_line(player, name_width=width) for player in shown]
     return _field(label, _code_block(lines), inline=False)
-
-
-def _player_line(player: PlayerAverage, width: int) -> str:
-    name = _display_name(player.player_name, width)
-    return (
-        f"{name}  {player.points:.1f} ({_iqr(player.points_p25, player.points_p75)}) | "
-        f"{player.rebounds:.1f} ({_iqr(player.rebounds_p25, player.rebounds_p75)}) | "
-        f"{player.assists:.1f} ({_iqr(player.assists_p25, player.assists_p75)})"
-    )
-
-
-def _display_name(name: str, width: int) -> str:
-    if len(name) <= width:
-        return name.ljust(width)
-    if width <= 3:
-        return name[:width]
-    return name[: width - 3] + "..."
-
-
-def _iqr(low: float, high: float) -> str:
-    return f"{_bound(low)}-{_bound(high)}"
-
-
-def _bound(value: float) -> str:
-    return str(int(round(value)))
 
 
 def _code_block(lines: list[str]) -> str:
@@ -677,9 +654,12 @@ _BOOK_NAMES = {
     "betmgm": "BetMGM",
     "bookmaker": "Bookmaker",
     "caesars": "Caesars",
+    "betonlineag": "BetOnline",
+    "betrivers": "BetRivers",
     "circa": "Circa",
     "draftkings": "DraftKings",
     "fanduel": "FanDuel",
+    "lowvig": "LowVig",
     "northstarbets": "NorthStar Bets",
     "pinnacle": "Pinnacle",
     "pointsbetus": "PointsBet",
@@ -786,24 +766,78 @@ def _game_cards(
     return cards
 
 
-def _pick_field(bet: BetRecommendation, card: _GameCard, pairs: Sequence[MarketPair]) -> dict[str, Any]:
+def _slate_fields(
+    slip: BetSlip,
+    cards: dict[str, _GameCard],
+    pairs: Sequence[MarketPair],
+) -> list[dict[str, Any]]:
+    order: list[str] = []
+    grouped: dict[str, list[BetRecommendation]] = {}
+    for bet in slip.bets:
+        grouped.setdefault(bet.game_id, []).append(bet)
+        if bet.game_id not in order:
+            order.append(bet.game_id)
+    fields: list[dict[str, Any]] = []
+    for game_id in order:
+        fields.extend(_game_fields(grouped[game_id], cards.get(game_id, _GameCard()), pairs))
+    return fields
+
+
+def _game_fields(
+    bets: Sequence[BetRecommendation],
+    card: _GameCard,
+    pairs: Sequence[MarketPair],
+) -> list[dict[str, Any]]:
+    name = _matchup_label(bets[0], card)
+    header = _sim_proj(card)
+    bullets = [_pick_bullet(bet, card, pairs) for bet in bets]
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    for bullet in bullets:
+        trial = [*current, bullet]
+        if current and len(_block_text(header if not chunks else None, trial)) > _MAX_FIELD:
+            chunks.append(current)
+            current = [bullet]
+        else:
+            current = trial
+    if current:
+        chunks.append(current)
+    fields: list[dict[str, Any]] = []
+    for index, chunk in enumerate(chunks):
+        label = name if index == 0 else f"{name} (cont.)"
+        text = _block_text(header if index == 0 else None, chunk)
+        fields.append(_field(label, text, inline=False))
+    return fields
+
+
+def _block_text(header: str | None, bullets: Sequence[str]) -> str:
+    lines: list[str] = []
+    if header:
+        lines.append(f"**Sim Proj:** {header}")
+    lines.extend(bullets)
+    return "\n".join(lines)
+
+
+def _pick_bullet(bet: BetRecommendation, card: _GameCard, pairs: Sequence[MarketPair]) -> str:
     american = _format_american(_book_american(bet, pairs))
-    lines = [
-        f"**{_pick_text(bet, card, american)}**",
-        f"**{_units(bet.stake_pct)}** • **Confidence:** {_confidence(bet.ev, bet.edge)}",
-        (
-            f"**Pricing:** Book {american} vs Model {_model_american(bet)} • "
-            f"EV {_pct(bet.ev)} • Edge {_pct(bet.edge)}"
-        ),
+    pick = _pick_text(bet, card, _price_label(bet, american, pairs))
+    return (
+        f"• **{pick}** — **{_units(bet.stake_pct)}** • "
+        f"**Confidence:** {_confidence(bet.ev, bet.edge)} • EV {_pct(bet.ev)}"
+    )
+
+
+def _price_label(bet: BetRecommendation, american: str, pairs: Sequence[MarketPair]) -> str:
+    books = f"{american} @ {_book_name(bet.book)}"
+    runners = [
+        f"{_format_american(price)} {_book_name(book)}" for book, price in _runner_ups(bet, pairs)
     ]
-    projected = _sim_proj(card)
-    if projected:
-        lines.append(f"**Sim Proj:** {projected}")
-    return _field(_matchup_label(bet, card), "\n".join(lines), inline=False)
+    if runners:
+        books = f"{books}, {', '.join(runners)}"
+    return f"({books})"
 
 
-def _pick_text(bet: BetRecommendation, card: _GameCard, american: str) -> str:
-    price = f"({american} @ {_book_name(bet.book)})"
+def _pick_text(bet: BetRecommendation, card: _GameCard, price: str) -> str:
     if bet.market in {MarketKey.h2h, MarketKey.spreads}:
         team = _side_team(bet, card)
         if bet.market is MarketKey.spreads and bet.line is not None:
@@ -846,6 +880,33 @@ def _sim_proj(card: _GameCard) -> str | None:
     )
 
 
+def _runner_ups(
+    bet: BetRecommendation,
+    pairs: Sequence[MarketPair],
+    *,
+    limit: int = 2,
+) -> list[tuple[str, int]]:
+    """Other books on this contract, best decimal price first."""
+    found: list[tuple[str, int, float]] = []
+    subject = _subject_key(bet.subject)
+    for pair in pairs:
+        if pair.game_id != bet.game_id or pair.book.casefold() == bet.book.casefold():
+            continue
+        if pair.market != bet.market or _subject_key(pair.subject) != subject:
+            continue
+        for outcome in pair.outcomes:
+            if outcome.side != bet.side or not _line_eq(outcome.line, bet.line):
+                continue
+            american = outcome.american
+            if american is None:
+                american = _american_from_decimal(outcome.decimal)
+            if american is None:
+                continue
+            found.append((pair.book, american, outcome.decimal))
+    found.sort(key=lambda item: item[2], reverse=True)
+    return [(book, american) for book, american, _decimal in found[:limit]]
+
+
 def _book_american(bet: BetRecommendation, pairs: Sequence[MarketPair]) -> int | None:
     subject = _subject_key(bet.subject)
     for pair in pairs:
@@ -859,13 +920,6 @@ def _book_american(bet: BetRecommendation, pairs: Sequence[MarketPair]) -> int |
             if outcome.american is not None:
                 return outcome.american
     return _american_from_decimal(bet.decimal_odds)
-
-
-def _model_american(bet: BetRecommendation) -> str:
-    price = _american_from_probability(bet.p_fair + bet.edge)
-    if price is None:
-        return "n/a"
-    return _format_american(price)
 
 
 def _confidence(ev: float, edge: float) -> str:
@@ -918,12 +972,6 @@ def _american_from_decimal(decimal: float) -> int | None:
     if decimal >= 2.0:
         return _round_half_away((decimal - 1.0) * 100.0)
     return _round_half_away(-100.0 / (decimal - 1.0))
-
-
-def _american_from_probability(probability: float) -> int | None:
-    if not math.isfinite(probability) or not 0.0 < probability < 1.0:
-        return None
-    return _american_from_decimal(1.0 / probability)
 
 
 def _round_half_away(value: float) -> int:
