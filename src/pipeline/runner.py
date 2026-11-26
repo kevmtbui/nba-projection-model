@@ -41,8 +41,8 @@ class SlateRun:
 
     ``simulations``, ``slate``, and ``pairs`` are the same objects the slip was
     priced from. The CLI prints box scores from them and posts Discord from
-    them: the private webhook gets the condensed slip and game scores, and a
-    different picks webhook gets the member card. ``--charts`` only writes
+    them: the private webhook gets the condensed slip and player projections,
+    and a different picks webhook gets the member card. ``--charts`` only writes
     PNGs under the reports directory.
     """
 

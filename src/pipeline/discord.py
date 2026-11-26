@@ -2,10 +2,12 @@
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
-``DISCORD_WEBHOOK_URL`` gets one plain-text message: the condensed slip, then
-one simulated score line per game. Player box scores stay on the CLI, and
-chart PNGs stay on disk. HTTP 429 waits ``retry_after`` seconds, then tries
-again. The message stays inside 2,000 characters.
+``DISCORD_WEBHOOK_URL`` gets plain text only. The first message is the
+condensed slip. Following messages are the simulated rotation for each game:
+a score header, then up to four players per team at 20 minutes or more, with
+points, rebounds, assists, threes, and PRA. Those messages stay at or under
+1,900 characters and split on newlines. Chart PNGs stay on disk. HTTP 429
+waits ``retry_after`` seconds, then tries again.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the
 unit-sized member card there only when that URL is set, differs from
@@ -31,7 +33,14 @@ import httpx
 
 from src.features.schema import MatchupSlate
 from src.markets.schema import MarketKey, MarketPair, Side
-from src.pipeline.boxscore import PlayerAverage, compact_player_line, display_rotation, game_boxes
+from src.pipeline.boxscore import (
+    DISPLAY_LIMIT,
+    DISPLAY_MINUTES,
+    PlayerAverage,
+    compact_player_line,
+    display_rotation,
+    game_boxes,
+)
 from src.pipeline.schema import LedgerReport
 from src.simulation.schema import GameSimulation, SlateSimulation
 from src.sizing.schema import BetRecommendation, BetSlip
@@ -45,6 +54,7 @@ API_MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
 _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
 _MAX_CONTENT = 2000
+_PLAYER_CHUNK = 1900
 _MAX_FIELD = 1024
 _MAX_FILES = 10
 _NAME_WIDTH = 22
@@ -139,20 +149,31 @@ def post_slip(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST the private slip plus one score line per simulated game.
+    """POST the private slip, then the simulated player lines.
 
     ``files`` is accepted and ignored, so chart PNGs are never uploaded.
-    The body is ``{"content": text, "embeds": []}``. Text longer than
-    2,000 characters keeps whole lines and drops the tail.
+    Each body is ``{"content": text, "embeds": []}``. The slip is the first
+    message. Player lines follow in chunks of at most 1,900 characters,
+    split on newlines. A slip longer than 2,000 characters keeps whole lines
+    and drops the tail.
     """
     del files
-    text = _model_message(slip, pairs=pairs, slate=slate, simulations=simulations)
-    payload = _content_payload(text)
+    messages = [_slate_message(slip, pairs=pairs, slate=slate)]
+    messages.extend(
+        _player_messages(simulations, pairs=pairs, slate=slate)
+    )
     target, headers = _route(url)
     owns = client is None
     http = client if client is not None else httpx.Client(timeout=10.0)
     try:
-        return _send(http, target, payload, headers)
+        first: httpx.Response | None = None
+        for text in messages:
+            response = _send(http, target, _content_payload(text), headers)
+            if first is None:
+                first = response
+        if first is None:
+            raise DiscordError("nothing to post")
+        return first
     finally:
         if owns:
             http.close()
@@ -309,44 +330,82 @@ def post_embeds(
             http.close()
 
 
-def _model_message(
-    slip: BetSlip,
+def _player_messages(
+    simulations: SlateSimulation | None,
     *,
     pairs: Sequence[MarketPair] = (),
     slate: MatchupSlate | None = None,
-    simulations: SlateSimulation | None = None,
-) -> str:
-    """Condensed slip, then one score line per game. No player box scores."""
-    slip_text = _slate_message(slip, pairs=pairs, slate=slate)
-    games = _simulation_block(simulations, pairs, slate)
-    if not games:
-        return slip_text
-    return f"{slip_text}\n\n{games}"
+) -> list[str]:
+    """Player box lines, split so each Discord message stays within 1,900 characters."""
+    return _newline_chunks(_player_projection_text(simulations, pairs=pairs, slate=slate), _PLAYER_CHUNK)
 
 
-def _simulation_block(
+def _player_projection_text(
     simulations: SlateSimulation | None,
-    pairs: Sequence[MarketPair],
-    slate: MatchupSlate | None,
+    *,
+    pairs: Sequence[MarketPair] = (),
+    slate: MatchupSlate | None = None,
 ) -> str:
+    """One score header per game, then the top rotation sorted by PRA."""
     if simulations is None or not simulations.games:
         return ""
+    boxes = {box.game_id: box for box in game_boxes(simulations, slate, pairs)}
     matchups = _slate_matchups(pairs, slate)
-    lines: list[str] = []
+    blocks: list[str] = []
     for game_id in sorted(simulations.games):
+        game = simulations.games[game_id]
+        box = boxes.get(game_id)
+        if box is None:
+            continue
         key = _game_key(game_id) or game_id
         away, home = matchups.get(key, ("AWY", "HME"))
-        lines.append(_game_line(simulations.games[game_id], away, home))
-    return "\n".join(lines)
+        lines = [_matchup_header(game, away, home)]
+        for team, side in ((away, box.away), (home, box.home)):
+            lines.extend(_player_stat_line(player, team) for player in _rotation_by_pra(side.players))
+        if len(lines) == 1:
+            continue
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
-def _game_line(game: GameSimulation, away: str, home: str) -> str:
-    spread = _signed_number(game.margin.fair_home_spread)
+def _matchup_header(game: GameSimulation, away: str, home: str) -> str:
+    return f"{away}@{home} ({game.away_total.mean:.1f} - {game.home_total.mean:.1f})"
+
+
+def _rotation_by_pra(players: Sequence[PlayerAverage]) -> tuple[PlayerAverage, ...]:
+    """Up to four players at 20 minutes or more, highest PRA first."""
+    kept = [player for player in players if player.minutes + 1e-9 >= DISPLAY_MINUTES]
+    kept.sort(key=lambda player: (-player.pra, -player.points, player.player_name.casefold(), player.player_id))
+    return tuple(kept[:DISPLAY_LIMIT])
+
+
+def _player_stat_line(player: PlayerAverage, team: str) -> str:
     return (
-        f"{away}@{home}: {game.away_total.mean:.1f} - {game.home_total.mean:.1f} | "
-        f"Total {game.total.mean:.1f} | Spread {home} {spread} | "
-        f"{home} {game.margin.home_win_prob:.1%} vs {away} {game.margin.away_win_prob:.1%}"
+        f"{player.player_name} ({team}): "
+        f"{player.points:.1f} PTS | {player.rebounds:.1f} REB | "
+        f"{player.assists:.1f} AST | {player.fg3m:.1f} 3PM | {player.pra:.1f} PRA"
     )
+
+
+def _newline_chunks(text: str, limit: int) -> list[str]:
+    """Split ``text`` on newlines so every chunk is at most ``limit`` characters."""
+    if not text:
+        return []
+    chunks: list[str] = []
+    current: list[str] = []
+    for raw in text.split("\n"):
+        line = raw if len(raw) <= limit else raw[:limit]
+        if not line and not current:
+            continue
+        if current and len("\n".join([*current, line])) > limit:
+            chunks.append("\n".join(current))
+            current = []
+            if not line:
+                continue
+        current.append(line)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 def _slate_message(

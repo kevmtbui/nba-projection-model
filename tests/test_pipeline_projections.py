@@ -145,15 +145,17 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     chart = reports / "date=2024-11-20" / "slate_projections.png"
     assert f"chart={chart}" in output
     assert chart.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert len(seen) == 1
-    assert str(seen[0].url) == WEBHOOK
-    assert seen[0].headers["content-type"].startswith("application/json")
-    body = seen[0].content
-    assert b"NBA Slate 2024-11-20" in body
-    assert b"slate_projections.png" not in body
-    assert b"\x89PNG" not in body
-    assert b'name="files[0]"' not in body
-    assert b"$10,000.00" not in body
+    assert len(seen) >= 1
+    assert all(str(request.url) == WEBHOOK for request in seen)
+    for request in seen:
+        assert request.headers["content-type"].startswith("application/json")
+        assert b"slate_projections.png" not in request.content
+        assert b"\x89PNG" not in request.content
+        assert b'name="files[0]"' not in request.content
+        assert b"$10,000.00" not in request.content
+        assert b" | Total " not in request.content
+    assert b"NBA Slate 2024-11-20" in seen[0].content
+    assert any(b"PRA" in request.content and b"PTS" in request.content for request in seen[1:])
 
 
 def test_run_discord_posts_charts_privately_and_picks_publicly(
@@ -198,16 +200,21 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
             client=client,
         )
     assert code == 0
-    assert [str(request.url) for request in seen] == [WEBHOOK, PICKS]
-    private, public = seen
-    assert private.headers["content-type"].startswith("application/json")
-    assert b"\x89PNG" not in private.content
-    assert b"slate_projections.png" not in private.content
-    assert b"slate_edges.png" not in private.content
-    private_body = json.loads(private.content)
-    assert private_body["embeds"] == []
-    assert private_body["content"].startswith("NBA Slate 2024-11-20 | Bets:")
-    assert " | Total " in private_body["content"]
+    assert str(seen[-1].url) == PICKS
+    assert all(str(request.url) == WEBHOOK for request in seen[:-1])
+    assert len(seen) >= 2
+    public = seen[-1]
+    for private in seen[:-1]:
+        assert private.headers["content-type"].startswith("application/json")
+        assert b"\x89PNG" not in private.content
+        assert b"slate_projections.png" not in private.content
+        assert b"slate_edges.png" not in private.content
+        private_body = json.loads(private.content)
+        assert private_body["embeds"] == []
+        assert len(private_body["content"]) <= 2000
+        assert " | Total " not in private_body["content"]
+    assert json.loads(seen[0].content)["content"].startswith("NBA Slate 2024-11-20 | Bets:")
+    assert any("PRA" in json.loads(request.content)["content"] for request in seen[1:-1])
     assert public.headers["content-type"].startswith("application/json")
     assert "NBA Model Picks — 2024-11-20".encode() in public.content
     assert b"1u = 1% bankroll" in public.content
@@ -241,7 +248,9 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
             ],
             client=client,
         ) == 0
-    assert [str(request.url) for request in seen] == [WEBHOOK]
+    assert seen
+    assert all(str(request.url) == WEBHOOK for request in seen)
+    assert json.loads(seen[0].content)["content"].startswith("NBA Slate 2024-11-20 | Bets:")
 
 
 def test_empty_offline_slate_stays_a_slip(
