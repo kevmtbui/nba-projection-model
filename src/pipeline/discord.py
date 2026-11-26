@@ -2,11 +2,13 @@
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
-``DISCORD_WEBHOOK_URL`` gets one embed: the recommended bets, then each
-simulated game with the top rotation (points, rebounds, assists, threes, and
-PRA). The description stays at or under 3,950 characters by trimming that
-rotation, and the post is never split into a second message. A slate with no
-games is one plain-text line. Chart PNGs stay on disk. HTTP 429 waits
+``DISCORD_WEBHOOK_URL`` gets one message: the recommended bets, then each
+simulated game with five players per team (points, rebounds, assists, threes,
+and PRA). Those games are packed into as many embeds as the message needs.
+Each description stays at or under 3,900 characters and the message stays at
+or under 5,850. A slate that still does not fit shortens the rotation, first
+to four per team. The post is never split into a second message. A slate with
+no games is one plain-text line. Chart PNGs stay on disk. HTTP 429 waits
 ``retry_after`` seconds, then tries again.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the
@@ -53,8 +55,12 @@ API_MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
 
 _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
-_DESC_LIMIT = 4096
-_DESC_BUDGET = 3950
+# Model output packs several embeds into one message. 3,900 leaves room under
+# the 4,096 description cap. 5,850 leaves room under the 6,000 message cap.
+_OUTPUT_DESC_BUDGET = 3900
+_OUTPUT_MESSAGE_BUDGET = 5850
+_OUTPUT_MINUTES = 15.0
+_OUTPUT_LIMITS = (5, 4, 3, 2, 1)
 _MAX_FIELD = 1024
 _MAX_FILES = 10
 _NAME_WIDTH = 22
@@ -150,13 +156,14 @@ def post_slip(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST one model-output embed: recommended bets, then player lines.
+    """POST one model-output message: recommended bets, then player lines.
 
     ``files`` is accepted and ignored, so chart PNGs are never uploaded.
-    The body is one embed, ``NBA Model Output — {date}``. Players start at
-    three per team and drop toward one per game until the description is at
-    or under 3,950 characters. A slate with no games is one plain-text line.
-    The post is a single message.
+    The body is one JSON payload, ``NBA Model Output — {date}``, with as
+    many embeds as the slate needs. Each team shows five players at 15
+    minutes or more, highest PRA first, away then home. A slate that would
+    pass 5,850 characters shortens that list, starting at four per team.
+    A slate with no games is one plain-text line. The post is a single message.
     """
     del files
     payload = _model_output_payload(
@@ -316,15 +323,6 @@ def post_embeds(
             http.close()
 
 
-_ROTATION_PLANS = (
-    ("team", 3),
-    ("team", 2),
-    ("team", 1),
-    ("game", 2),
-    ("game", 1),
-)
-
-
 def _model_output_payload(
     slip: BetSlip,
     *,
@@ -332,7 +330,7 @@ def _model_output_payload(
     slate: MatchupSlate | None,
     pairs: Sequence[MarketPair],
 ) -> dict[str, Any]:
-    """One embed when games are scheduled, otherwise one plain-text line."""
+    """One message when games are scheduled, otherwise one plain-text line."""
     day = _output_day(slip, simulations, slate)
     if not _has_scheduled_games(simulations, slate):
         return {
@@ -340,18 +338,12 @@ def _model_output_payload(
             "embeds": [],
         }
     return {
-        "embeds": [
-            {
-                "title": f"NBA Model Output — {day}",
-                "description": _model_description(
-                    slip,
-                    simulations=simulations,
-                    slate=slate,
-                    pairs=pairs,
-                ),
-                "color": _COLOR,
-            }
-        ],
+        "embeds": _model_output_embeds(
+            slip,
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+        ),
         "files": [],
     }
 
@@ -378,42 +370,38 @@ def _has_scheduled_games(
     return slate is not None and bool(slate.games)
 
 
-def _model_description(
+def _model_output_embeds(
     slip: BetSlip,
     *,
     simulations: SlateSimulation | None,
     slate: MatchupSlate | None,
     pairs: Sequence[MarketPair],
-) -> str:
-    """Bets, then projections. Trim the rotation until the text fits in one embed."""
+) -> list[dict[str, Any]]:
+    """Bets, then each game. Shorten the rotation until one message can hold it."""
+    title = f"NBA Model Output — {_output_day(slip, simulations, slate)}"
     bets = _bets_block(slip, pairs=pairs, slate=slate)
     if simulations is None or not simulations.games:
-        return _clip_lines(bets, _DESC_LIMIT)
-    chosen = bets
-    for mode, limit in _ROTATION_PLANS:
-        projections = _projection_text(
-            simulations,
-            pairs=pairs,
-            slate=slate,
-            mode=mode,
-            limit=limit,
-        )
-        text = f"{bets}\n\n{projections}" if projections else bets
-        chosen = text
-        if len(text) <= _DESC_BUDGET:
-            return text
-    return _clip_lines(chosen, _DESC_LIMIT)
+        return [_output_embed(title, _clip_lines(bets, _OUTPUT_DESC_BUDGET))]
+    for limit in _OUTPUT_LIMITS:
+        blocks = _game_blocks(simulations, pairs=pairs, slate=slate, limit=limit)
+        packed = _pack_output(title, bets, blocks)
+        if packed is not None:
+            return packed
+    blocks = _game_blocks(simulations, pairs=pairs, slate=slate, limit=1)
+    packed = _pack_output(title, bets, blocks, allow_drop=True)
+    if packed is not None:
+        return packed
+    return [_output_embed(title, _clip_lines(bets, _OUTPUT_DESC_BUDGET))]
 
 
-def _projection_text(
+def _game_blocks(
     simulations: SlateSimulation,
     *,
     pairs: Sequence[MarketPair],
     slate: MatchupSlate | None,
-    mode: str,
     limit: int,
-) -> str:
-    """One score header per game, then the top rotation sorted by PRA."""
+) -> list[str]:
+    """One block per game: the score header, away players, then home players."""
     boxes = {box.game_id: box for box in game_boxes(simulations, slate, pairs)}
     matchups = _slate_matchups(pairs, slate)
     blocks: list[str] = []
@@ -425,17 +413,70 @@ def _projection_text(
         key = _game_key(game_id) or game_id
         away, home = matchups.get(key, ("AWY", "HME"))
         lines = [_matchup_header(game, away, home)]
-        if mode == "game":
-            pool = (*box.away.players, *box.home.players)
-            lines.extend(_player_stat_line(player) for player in _rotation_by_pra(pool, limit))
-        else:
-            for side in (box.away, box.home):
-                lines.extend(
-                    _player_stat_line(player) for player in _rotation_by_pra(side.players, limit)
-                )
+        for side in (box.away, box.home):
+            lines.extend(
+                _player_stat_line(player)
+                for player in _rotation_by_pra(side.players, limit, minutes=_OUTPUT_MINUTES)
+            )
         blocks.append("\n".join(lines))
-    # One newline between the header and each player, a blank line between games.
-    return "\n\n".join(blocks)
+    return blocks
+
+
+def _pack_output(
+    title: str,
+    bets: str,
+    blocks: list[str],
+    *,
+    allow_drop: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Split whole games across embeds. ``None`` means this rotation does not fit."""
+    lead = bets if len(bets) <= _OUTPUT_DESC_BUDGET else _clip_lines(bets, _OUTPUT_DESC_BUDGET)
+    kept = list(blocks)
+    if allow_drop:
+        while kept and _assemble_output(title, lead, kept) is None:
+            kept.pop()
+    return _assemble_output(title, lead, kept)
+
+
+def _assemble_output(
+    title: str,
+    bets: str,
+    blocks: list[str],
+) -> list[dict[str, Any]] | None:
+    if any(len(block) > _OUTPUT_DESC_BUDGET for block in blocks):
+        return None
+    pending = list(blocks)
+    first: list[str] = []
+    while pending and len(_join_output(bets, [*first, pending[0]])) <= _OUTPUT_DESC_BUDGET:
+        first.append(pending.pop(0))
+    texts = [_join_output(bets, first)]
+    while pending:
+        group: list[str] = []
+        while pending and len(_join_output(None, [*group, pending[0]])) <= _OUTPUT_DESC_BUDGET:
+            group.append(pending.pop(0))
+        if not group:
+            return None
+        texts.append(_join_output(None, group))
+    embeds = [_output_embed(title, text) for text in texts if text]
+    if not embeds or len(embeds) > _MAX_EMBEDS:
+        return None
+    if _total_chars(embeds) > _OUTPUT_MESSAGE_BUDGET:
+        return None
+    return embeds
+
+
+def _join_output(lead: str | None, blocks: list[str]) -> str:
+    """A blank line between the bets and each game, and between games."""
+    parts = [lead] if lead else []
+    parts.extend(blocks)
+    return "\n\n".join(parts)
+
+
+def _output_embed(title: str, description: str) -> dict[str, Any]:
+    embed: dict[str, Any] = {"title": _clip(title, 256), "color": _COLOR}
+    if description:
+        embed["description"] = description
+    return embed
 
 
 def _matchup_header(game: GameSimulation, away: str, home: str) -> str:
@@ -445,9 +486,14 @@ def _matchup_header(game: GameSimulation, away: str, home: str) -> str:
     return f"**{away} @ {home}** (`{away_score} - {home_score}` | Tot `{total}`)"
 
 
-def _rotation_by_pra(players: Sequence[PlayerAverage], limit: int) -> tuple[PlayerAverage, ...]:
-    """Players at 20 minutes or more, highest PRA first, clipped to ``limit``."""
-    kept = [player for player in players if player.minutes + 1e-9 >= DISPLAY_MINUTES]
+def _rotation_by_pra(
+    players: Sequence[PlayerAverage],
+    limit: int,
+    *,
+    minutes: float = DISPLAY_MINUTES,
+) -> tuple[PlayerAverage, ...]:
+    """Players at ``minutes`` or more, highest PRA first, clipped to ``limit``."""
+    kept = [player for player in players if player.minutes + 1e-9 >= minutes]
     kept.sort(key=lambda player: (-player.pra, -player.points, player.player_name.casefold(), player.player_id))
     return tuple(kept[:limit])
 

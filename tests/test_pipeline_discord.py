@@ -174,26 +174,16 @@ def test_slate_posts_every_bet_in_one_message_without_charts(
     assert embed["title"] == "NBA Model Output — 2024-11-20"
     description = embed["description"]
     assert len(description) <= 4096
-    assert len(description) <= 3950
+    assert _measure(body["embeds"]) <= 6000
     assert " | Total " not in description
     assert "Spread BOS" not in description
     assert description.startswith("**Bets: 11 |")
     for index in range(11):
         assert f"Player {index:02d} Over" in description
     assert "AWY@HME" not in description
-    header = "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)"
-    assert (
-        f"{header}\n"
-        "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)\n"
-        "`Tyrese Maxey` 24.0p / 4.0r / 6.0a / 2.0 3m (**34.0 PRA**)"
-    ) in description
-    assert (
-        "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n"
-        "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)\n"
-        "`Derrick White` 15.0p / 4.0r / 5.0a / 2.0 3m (**24.0 PRA**)"
-    ) in description
+    assert _ten_player_block() in description
     assert "Payton Pritchard" not in description
-    assert "Jrue Holiday" not in description
+    assert "Two Way" not in description
     assert "PRA" in description
 
 
@@ -544,16 +534,13 @@ def test_private_slip_and_public_picks_stay_on_their_own_webhooks(
     assert embed["title"] == "NBA Model Output — 2024-11-20"
     description = embed["description"]
     assert len(description) <= 4096
+    assert _measure(private["embeds"]) <= 6000
     assert description.startswith("**Bets: 3 |")
     assert "• DET@ORL | " in description
     assert " | Total " not in description
     assert "Spread ORL" not in description
-    assert "Kelly" not in description
-    assert "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)" in description
-    assert "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)" in description
-    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
+    assert _ten_player_block() in description
     assert "Payton Pritchard" not in description
-    assert "Al Horford" not in description
     public = json.loads(seen[1].content)
     posted = json.dumps(public)
     assert public["embeds"][0]["title"] == "NBA Model Picks — 2024-11-20"
@@ -675,11 +662,10 @@ def test_zero_bet_slate_posts_one_line_and_keeps_picks_silent(
     assert description.startswith("No +EV bets found.")
     assert "NBA Model Picks" not in description
     assert len(description) <= 4096
-    header = "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)"
-    assert f"{header}\n`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)" in description
-    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n`Jaylen Brown`" in description
-    assert "`Derrick White`" in description
-    assert "Jrue Holiday" not in description
+    assert _measure(body["embeds"]) <= 6000
+    assert _ten_player_block() in description
+    assert "Payton Pritchard" not in description
+    assert "Two Way" not in description
     assert "Spread BOS" not in description
 
 
@@ -705,26 +691,81 @@ def test_empty_slate_is_one_message_even_with_many_games(monkeypatch: pytest.Mon
     assert len(seen) == 1
     body = json.loads(seen[0].content)
     assert body["files"] == []
-    assert len(body["embeds"]) == 1
-    description = body["embeds"][0]["description"]
+    embeds = body["embeds"]
+    assert embeds
+    description = "\n".join(embed["description"] for embed in embeds)
     assert description.startswith("No +EV bets found.")
-    assert len(description) <= 3950
-    assert len(description) <= 4096
+    assert all(len(embed["description"]) <= 4096 for embed in embeds)
+    assert _measure(embeds) <= 6000
     assert description.count("**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)") == 11
-    block = (
+    assert _ten_player_block() not in description
+    four = (
         "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)\n"
         "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)\n"
         "`Tyrese Maxey` 24.0p / 4.0r / 6.0a / 2.0 3m (**34.0 PRA**)\n"
+        "`Paul George` 18.0p / 5.0r / 4.0a / 2.0 3m (**27.0 PRA**)\n"
+        "`Kelly Oubre` 14.0p / 5.0r / 1.0a / 2.0 3m (**20.0 PRA**)\n"
         "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n"
-        "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)"
+        "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)\n"
+        "`Derrick White` 15.0p / 4.0r / 5.0a / 2.0 3m (**24.0 PRA**)\n"
+        "`Jrue Holiday` 12.0p / 5.0r / 4.0a / 2.0 3m (**21.0 PRA**)"
     )
-    assert block in description
-    assert f"{block}\n\n**PHI @ BOS**" in description
-    assert description.count("`Jaylen Brown`") == 11
-    assert "Derrick White" not in description
-    assert "Paul George" not in description
+    assert four in description
+    assert f"{four}\n\n**PHI @ BOS**" in description
+    assert description.count("`Jrue Holiday`") == 11
+    assert "Al Horford" not in description
+    assert "Andre Drummond" not in description
     assert "PRA" in description
     assert "Spread " not in description
+
+
+def test_seven_games_keep_five_per_team_in_one_post(monkeypatch: pytest.MonkeyPatch) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slate, simulations, pairs = _projected_slate(games=7)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(_empty_slip(), url=WEBHOOK, client=client, simulations=simulations, slate=slate, pairs=pairs)
+    assert len(seen) == 1
+    body = json.loads(seen[0].content)
+    assert body["files"] == []
+    embeds = body["embeds"]
+    assert len(embeds) >= 2
+    text = "\n".join(embed["description"] for embed in embeds)
+    assert _ten_player_block() in text
+    assert text.count("`Al Horford`") == 7
+    assert text.count("`Andre Drummond`") == 7
+    assert "Payton Pritchard" not in text
+    assert "Two Way" not in text
+    assert all(len(embed["description"]) <= 4096 for embed in embeds)
+    assert _measure(embeds) <= 6000
+
+
+def test_fifteen_game_slate_stays_one_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slate, simulations, pairs = _projected_slate(games=15)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(_empty_slip(), url=WEBHOOK, client=client, simulations=simulations, slate=slate, pairs=pairs)
+    assert len(seen) == 1
+    body = json.loads(seen[0].content)
+    assert body["files"] == []
+    embeds = body["embeds"]
+    text = "\n".join(embed["description"] for embed in embeds)
+    assert text.count("**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)") == 15
+    assert all(len(embed["description"]) <= 4096 for embed in embeds)
+    assert _measure(embeds) <= 6000
 
 
 def test_chart_files_are_not_uploaded_with_the_slate(
@@ -771,6 +812,25 @@ def test_chart_files_are_not_uploaded_with_the_slate(
     assert description.startswith("No +EV bets found.")
     assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
     assert " | Total " not in description
+
+
+def _ten_player_block() -> str:
+    """Away five, then home five, at 15 minutes or more, highest PRA first."""
+    return "\n".join(
+        (
+            "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)",
+            "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)",
+            "`Tyrese Maxey` 24.0p / 4.0r / 6.0a / 2.0 3m (**34.0 PRA**)",
+            "`Paul George` 18.0p / 5.0r / 4.0a / 2.0 3m (**27.0 PRA**)",
+            "`Kelly Oubre` 14.0p / 5.0r / 1.0a / 2.0 3m (**20.0 PRA**)",
+            "`Andre Drummond` 8.0p / 8.0r / 1.0a / 2.0 3m (**17.0 PRA**)",
+            "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)",
+            "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)",
+            "`Derrick White` 15.0p / 4.0r / 5.0a / 2.0 3m (**24.0 PRA**)",
+            "`Jrue Holiday` 12.0p / 5.0r / 4.0a / 2.0 3m (**21.0 PRA**)",
+            "`Al Horford` 9.0p / 7.0r / 2.0a / 2.0 3m (**18.0 PRA**)",
+        )
+    )
 
 
 def _measure(embeds: list[dict]) -> int:
