@@ -100,9 +100,9 @@ def test_run_game_and_summarize_meet_the_phase_contract() -> None:
     expected_away = float(draws.scoring.away_poss.mean() * params.away.ortg / 100.0)
     assert sim.margin.mean == pytest.approx(expected_home - expected_away, abs=1.0)
     assert sim.total.mean == pytest.approx(expected_home + expected_away, abs=1.0)
-    # League prior is 100 possessions at 1.155 PPP, about 231 points.
-    # A 98.5-pace game at the same efficiency is about 227.5.
-    assert 228.0 <= sim.total.mean <= 234.0
+    # Opening night is 100 possessions at 1.175 PPP, about 235 points.
+    # A ~97-pace slate game at the same efficiency is about 228.
+    assert 232.0 <= sim.total.mean <= 238.0
     assert sim.home_total.mean == pytest.approx(expected_home, abs=1.0)
     assert sim.away_total.mean == pytest.approx(expected_away, abs=1.0)
     assert sim.players == []

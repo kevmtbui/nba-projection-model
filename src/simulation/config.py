@@ -23,18 +23,18 @@ PACE_MIN = 88.0
 PACE_MAX = 112.0
 
 # Opening-night scoring mean when no factor, hat, or bucket PPP is finite.
-# 115.5 points per 100 possessions. An average 98.5-pace matchup is about
-# 113.8 points per team and a 227.5 total. Raw play-by-play rows are not
-# allowed to replace it with a ~105 offensive rating.
-LEAGUE_ORTG = 115.5
+# 117.5 points per 100 possessions. A ~97-pace matchup is about 114 points
+# per team and a 228 total. Raw play-by-play rows are not allowed to
+# replace it with a ~105 offensive rating.
+LEAGUE_ORTG = 117.5
 LEAGUE_PPP = LEAGUE_ORTG / 100.0
 PPP_MIN = 0.70
 PPP_MAX = 1.55
-# League baseline PPP stays inside [1.145, 1.170]. A possession dump that
+# League baseline PPP stays inside [1.165, 1.185]. A possession dump that
 # still contains uncleaned play-by-play rows reports ~1.05 and is lifted
 # to the floor.
-PPP_BASELINE_MIN = 1.145
-PPP_BASELINE_MAX = 1.170
+PPP_BASELINE_MIN = 1.165
+PPP_BASELINE_MAX = 1.185
 
 LEAGUE_EFG = 0.545
 LEAGUE_TOV = 0.128
@@ -106,10 +106,11 @@ TS_FACTOR_FLOOR = 0.85
 # Current-season games at which current form and multi-season history tie.
 # A partial season stays mostly on the prior two seasons.
 FORM_PRIOR_GAMES = 40.0
-# Games of league-mean PPP mixed into a team that already has a sample.
-# 16 keeps real team-to-team separation while the anchor stays near 1.155 PPP.
-# Opening night (zero games) keeps the structural or hat rating.
-RATING_PRIOR_GAMES = 16.0
+# Games of league-mean PPP and eFG mixed into a team that already has a sample.
+# 8 lets a fast offense reach a 230–238 total and a slow one stay near 216–222
+# while the anchor stays near 1.175 PPP. Opening night (zero games) keeps the
+# structural or hat rating.
+RATING_PRIOR_GAMES = 8.0
 # Rotation scoring rate. 0.45 points per minute is about 16 points in 35 minutes.
 PTS_PER_MIN_PRIOR = 0.45
 # A 60-minute rookie is still two-thirds of the way back to 0.45. A multi-season

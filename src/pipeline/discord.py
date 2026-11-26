@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from src.features.schema import MatchupSlate
+from src.markets.config import ONTARIO_BOOKS
 from src.markets.schema import MarketKey, MarketPair, Side
 from src.pipeline.boxscore import (
     DISPLAY_MINUTES,
@@ -65,6 +66,7 @@ _PICKS_FOOTER = "1u = 1% bankroll • Lines verified at post time"
 _PART_RESERVE = "\nPart 99 of 99"
 _EASTERN = ZoneInfo("America/New_York")
 _LINE_ATOL = 1e-6
+_ONTARIO_BOOKS = {book.casefold() for book in ONTARIO_BOOKS}
 
 
 class DiscordError(RuntimeError):
@@ -432,6 +434,7 @@ def _projection_text(
                     _player_stat_line(player) for player in _rotation_by_pra(side.players, limit)
                 )
         blocks.append("\n".join(lines))
+    # One newline between the header and each player, a blank line between games.
     return "\n\n".join(blocks)
 
 
@@ -1192,6 +1195,8 @@ def _runner_ups(
     found: list[tuple[str, int, float]] = []
     subject = _subject_key(bet.subject)
     for pair in pairs:
+        if pair.book.casefold() not in _ONTARIO_BOOKS:
+            continue
         if pair.game_id != bet.game_id or pair.book.casefold() == bet.book.casefold():
             continue
         if pair.market != bet.market or _subject_key(pair.subject) != subject:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 # Keep a row when EV is strictly above this stake-fraction.
 EV_THRESHOLD = 0.0
-# Weight on the sharp fair price once a raw edge reaches EDGE_BLEND_SPAN.
-# Smaller disagreements keep more of the model, so a 7-point edge stays a
-# bet. A 40–90 point edge is pulled into about 4–9 points.
-MARKET_BLEND = 0.90
-EDGE_BLEND_SPAN = 0.40
+# Base weight on the sharp fair log-odds. The model keeps the rest (0.30)
+# until |logit(p_model) - logit(p_fair)| is large, which damps the model
+# further. 0 leaves the raw simulation probability in place. A +290
+# underdog (p_fair ≈ 0.256) the sim prices at 0.468 lands near 0.29.
+MARKET_BLEND = 0.70
+# Logit-gap scale for that extra damping. Larger gaps shrink harder.
+LOGIT_DAMP_SPAN = 1.35
 DEVIG_METHOD = "multiplicative"
 AGGREGATION = "weighted"
 

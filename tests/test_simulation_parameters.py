@@ -110,7 +110,14 @@ def test_null_matchup_uses_league_priors() -> None:
     assert from_sides.pace_mu == pytest.approx(98.5)
     held = prepare_game(_matchup(pace=PaceBlock(expected_pace=101.0)))
     assert held.pace_mu == pytest.approx(101.0)
-    assert 98.5 * LEAGUE_PPP == pytest.approx(113.8, abs=0.05)
+    # A 94-pace estimate is lifted to 97. At 1.175 PPP that is about 114 a side.
+    assert 97.0 * LEAGUE_PPP == pytest.approx(114.0, abs=0.2)
+    typical = prepare_game(_matchup(pace=PaceBlock(expected_pace=94.0)))
+    assert typical.pace_mu == pytest.approx(97.0)
+    assert typical.home.ppp == pytest.approx(LEAGUE_PPP)
+    projected = typical.pace_mu * (typical.home.ppp + typical.away.ppp)
+    assert projected == pytest.approx(228.0, abs=1.0)
+    assert 227.0 <= projected <= 230.0
 
 
 def test_broken_possession_feed_uses_league_pace_and_scoring() -> None:
@@ -419,9 +426,12 @@ def test_short_sample_hats_shrink_toward_the_league_mean() -> None:
             )
         )
     )
-    assert rated.home.efg < 0.56
-    assert rated.home.efg > LEAGUE_EFG - 0.02
-    assert rated.home.ppp == pytest.approx(LEAGUE_PPP, abs=0.03)
+    offense = (12 * 0.50 + 15 * LEAGUE_EFG) / (12 + 15)
+    shrunk = 0.5 * (offense + LEAGUE_EFG)
+    expected = (12 * 0.62 + RATING_PRIOR_GAMES * shrunk) / (12 + RATING_PRIOR_GAMES)
+    assert rated.home.efg == pytest.approx(expected)
+    assert LEAGUE_EFG < rated.home.efg < 0.62
+    assert rated.home.ppp == pytest.approx(LEAGUE_PPP, abs=0.04)
 
 
 def test_home_court_prior_fills_a_missing_sample_and_stays_in_band() -> None:
@@ -483,8 +493,8 @@ def test_possession_sample_replaces_rates_with_a_positive_denominator() -> None:
     baseline = baseline_from_frames(pl.DataFrame(), possessions, boxes, TIP)
 
     assert baseline.ppp == pytest.approx(PPP_BASELINE_MIN)
-    assert PPP_BASELINE_MIN == pytest.approx(1.145)
-    assert PPP_BASELINE_MAX == pytest.approx(1.170)
+    assert PPP_BASELINE_MIN == pytest.approx(1.165)
+    assert PPP_BASELINE_MAX == pytest.approx(1.185)
     rich = possessions.with_columns(pl.Series("points_scored", [8, 8]))
     high = baseline_from_frames(pl.DataFrame(), rich, boxes, TIP)
     assert high.ppp == pytest.approx(PPP_BASELINE_MAX)

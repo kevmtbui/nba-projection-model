@@ -20,7 +20,6 @@ from src.simulation.config import (
     B2B_EDGE,
     FG_PCT_MAX,
     FG_PCT_MIN,
-    FORM_PRIOR_GAMES,
     FTR_MULTIPLIER_MAX,
     FTR_MULTIPLIER_MIN,
     LEAGUE_FT_PCT,
@@ -54,8 +53,8 @@ from src.simulation.priors import LeagueBaseline, cap_rotation, empty_players, f
 # broken clock (zero-duration possessions), not a fast or slow team.
 _PACE_TRUST_LO = 70.0
 _PACE_TRUST_HI = 130.0
-# Shrunk paces under 99 are halfway back to the league 100. A 97-possession
-# matchup becomes 98.5, and 98.5 * 1.155 PPP is about 113.8 points per team.
+# Shrunk paces under 99 are halfway back to the league 100. A 94-possession
+# estimate becomes 97, and 97 * 1.175 PPP is about 114 points per team.
 _SLOW_PACE = 99.0
 # Modern team floors. A sample below these is missing makes, threes, or boards.
 _FT_PCT_FLOOR = 0.65
@@ -315,10 +314,21 @@ def _projected_efg(offense: TeamSide, defense: TeamSide, baseline: LeagueBaselin
     games = max(int(offense.season_games), 0)
     if games <= 0:
         return hat
-    # The box rate is already shrunk once. Blend that rate with the positional
-    # hat by sample size. Shrinking the hat toward the league mean and then
-    # averaging again pulls a real offense back to the prior twice.
-    weight = float(FORM_PRIOR_GAMES)
+    # The box rate is already shrunk once. Blend the positional hat with that
+    # rate on the same 8-game prior as PPP, so a hot or cold offense is not
+    # flattened back to the league mean a second time.
+    return _blended_efg(hat, shrunk, games)
+
+
+def _blended_efg(hat: float, shrunk: float, season_games: int) -> float:
+    """Pull a positional eFG hat toward the shrunk box rate.
+
+    ``RATING_PRIOR_GAMES`` is the weight on the box rate. A shorter prior
+    leaves more of the hat, which is what separates a high-scoring offense
+    from a rebuilding one.
+    """
+    games = max(int(season_games), 0)
+    weight = float(RATING_PRIOR_GAMES)
     return (games * float(hat) + weight * float(shrunk)) / (games + weight)
 
 

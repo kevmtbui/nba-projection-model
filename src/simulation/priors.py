@@ -1034,7 +1034,7 @@ def _possession_baseline(
     tov = float(totals["turnovers"])
     misses = fga - float(totals["field_goals_made"])
     # Row count is the possession denominator only after junk play-by-play
-    # rows have been dropped. The result is still held inside [1.145, 1.170]
+    # rows have been dropped. The result is still held inside [1.165, 1.185]
     # so a dirty dump cannot publish a ~1.05 league prior.
     ppp = float(totals["points_scored"]) / n
     ppp = min(max(ppp, PPP_BASELINE_MIN), PPP_BASELINE_MAX)

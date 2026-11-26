@@ -185,6 +185,7 @@ def test_offline_slate_records_clv_and_settles_without_a_socket(
         seed=0,
     )
     assert priced.slip.bets
+    assert all(bet.ev < 0.15 for bet in priced.slip.bets)
     assert {bet.book for bet in priced.slip.bets} <= set(ONTARIO_BOOKS)
     assert priced.slip.model_dump() == size_book(priced.edge_book, bankroll=BANKROLL).model_dump()
     for bet in priced.slip.bets:
@@ -206,7 +207,7 @@ def test_offline_slate_records_clv_and_settles_without_a_socket(
     assert again.already_stamped == stamped.stamped
 
     closed_rows = Ledger(ledger_root).records(TIP)
-    known = next(row for row in closed_rows if row.market is MarketKey.h2h)
+    known = next(row for row in closed_rows if row.market is MarketKey.totals)
     fair = _closing_fair(normalize(load_snapshot(closing)), known)
     assert known.p_close_fair == pytest.approx(fair)
     assert known.clv_prob == pytest.approx(known.p_close_fair - 1.0 / known.decimal_odds)
@@ -299,7 +300,7 @@ def test_offline_slate_records_clv_and_settles_without_a_socket(
     try:
         count = connection.execute("SELECT COUNT(*) FROM ledger").fetchone()
         stored = connection.execute(
-            "SELECT clv_prob, p_close_fair, decimal_odds FROM ledger WHERE game_id = ? AND market = 'h2h' AND book != 'betmgm'",
+            "SELECT clv_prob, p_close_fair, decimal_odds FROM ledger WHERE game_id = ? AND market = 'totals'",
             [GAME_ID],
         ).fetchone()
     finally:

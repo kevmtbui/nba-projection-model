@@ -17,8 +17,8 @@ from src.markets.config import (
     AGGREGATION,
     DEVIG_METHOD,
     EV_THRESHOLD,
-    EDGE_BLEND_SPAN,
     LINE_ATOL,
+    LOGIT_DAMP_SPAN,
     MARKET_BLEND,
     SHARP_WEIGHTS,
     STAT_BY_MARKET,
@@ -108,24 +108,41 @@ def blend_toward_market(
     p_fair: float,
     blend: float,
 ) -> tuple[float, float, float]:
-    """Shrink the no-push win probability toward the sharp fair price.
+    """Shrink model log-odds toward the sharp fair price, then invert.
 
-    ``blend`` is the weight on ``p_fair`` once the raw edge reaches
-    ``EDGE_BLEND_SPAN``. A smaller gap uses that fraction of the weight, so
-    a 40-point edge is cut to a few points and a 7-point edge is only nudged.
-    The push rate stays put.
+    ``blend`` is the base weight on ``logit(p_fair)``. ``0`` returns the
+    simulation probabilities. The model keeps ``1 - blend`` of its own
+    log-odds, and a large ``|logit(p_model) - logit(p_fair)|`` damps that
+    share further. A +290 underdog (``p_fair`` 0.256) the sim prices at
+    0.468 lands near 0.29. The push rate stays put.
     """
-    weight = min(max(float(blend), 0.0), 1.0)
-    if weight <= 0.0 or p_push >= 1.0:
+    fair_weight = min(max(float(blend), 0.0), 1.0)
+    if fair_weight <= 0.0 or p_push >= 1.0:
         return p_win, p_push, p_loss
     conditional = p_win / (1.0 - p_push)
-    gap = abs(conditional - float(p_fair))
-    span = EDGE_BLEND_SPAN if EDGE_BLEND_SPAN > 0.0 else 1.0
-    applied = weight * min(gap / span, 1.0)
-    shrunk = (1.0 - applied) * conditional + applied * float(p_fair)
+    model_logit = _logit(conditional)
+    fair_logit = _logit(p_fair)
+    gap = abs(model_logit - fair_logit)
+    span = LOGIT_DAMP_SPAN if LOGIT_DAMP_SPAN > 0.0 else 1.0
+    model_weight = (1.0 - fair_weight) / (1.0 + (gap / span) ** 2)
+    shrunk = _sigmoid(model_weight * model_logit + (1.0 - model_weight) * fair_logit)
     shrunk = min(max(shrunk, 0.0), 1.0)
     live = 1.0 - p_push
     return shrunk * live, p_push, (1.0 - shrunk) * live
+
+
+def _logit(probability: float) -> float:
+    """``log(p / (1 - p))`` with both tails clipped off 0 and 1."""
+    clipped = min(max(float(probability), 1e-6), 1.0 - 1e-6)
+    return math.log(clipped / (1.0 - clipped))
+
+
+def _sigmoid(value: float) -> float:
+    """Inverse of :func:`_logit`."""
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp = math.exp(value)
+    return exp / (1.0 + exp)
 
 
 def model_edge(p_win: float, p_push: float, p_fair: float) -> float | None:

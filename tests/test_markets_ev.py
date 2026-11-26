@@ -9,7 +9,7 @@ import pytest
 
 from src.markets.config import MARKET_BLEND, ONTARIO_BOOKS
 from src.markets.devig import consensus, devig
-from src.markets.ev import filter_edges, outcome_probabilities
+from src.markets.ev import blend_toward_market, expected_value, filter_edges, outcome_probabilities
 from src.markets.odds import american_to_decimal, implied_from_american, normalize, parse_snapshot
 from src.markets.schema import BookOutcome, MarketKey, MarketPair, ProbabilitySource, Side
 from src.simulation.engine import GameDraws
@@ -376,9 +376,21 @@ def test_market_blend_shrinks_a_large_edge_into_the_pre_tip_band() -> None:
     board = filter_edges(_game(home_win=0.90, away_win=0.10), [_h2h(-110, -110)])
     assert len(board.edges) == 1
     edge = board.edges[0]
+    shrunk, _push, _loss = blend_toward_market(0.90, 0.0, 0.10, 0.5, MARKET_BLEND)
     assert edge.p_fair == pytest.approx(0.5)
-    assert edge.p_win == pytest.approx(0.5 + (1.0 - MARKET_BLEND) * 0.40)
-    assert 0.01 <= edge.edge <= 0.10
+    assert edge.p_win == pytest.approx(shrunk)
+    assert edge.p_win < 0.60
+    assert 0.01 <= edge.edge < 0.15
+    assert edge.ev < 0.15
+
+
+def test_logit_shrinkage_keeps_a_long_underdog_under_fifteen_percent() -> None:
+    """+290 is decimal 3.90. Fair 0.256 and a raw sim of 0.468 must land near 0.29."""
+    p_win, p_push, p_loss = blend_toward_market(0.468, 0.0, 0.532, 0.256, MARKET_BLEND)
+    assert p_push == pytest.approx(0.0)
+    assert 0.29 <= p_win <= 0.30
+    assert 0.035 <= p_win - 0.256 <= 0.045
+    assert expected_value(p_win, p_loss, 3.90) < 0.15
 
 
 def test_even_money_edge_is_five_percent() -> None:

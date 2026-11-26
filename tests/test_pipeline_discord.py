@@ -181,9 +181,17 @@ def test_slate_posts_every_bet_in_one_message_without_charts(
     for index in range(11):
         assert f"Player {index:02d} Over" in description
     assert "AWY@HME" not in description
-    assert "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)" in description
-    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
-    assert "`Derrick White`" in description
+    header = "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)"
+    assert (
+        f"{header}\n"
+        "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)\n"
+        "`Tyrese Maxey` 24.0p / 4.0r / 6.0a / 2.0 3m (**34.0 PRA**)"
+    ) in description
+    assert (
+        "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n"
+        "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)\n"
+        "`Derrick White` 15.0p / 4.0r / 5.0a / 2.0 3m (**24.0 PRA**)"
+    ) in description
     assert "Payton Pritchard" not in description
     assert "Jrue Holiday" not in description
     assert "PRA" in description
@@ -315,7 +323,13 @@ def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
             "overround": outcomes[0].p_raw + outcomes[1].p_raw - 1.0,
         }
     )
-    embeds = picks_embeds(slip, pairs=[pair, runner], simulations=simulations)
+    offshore = [
+        _priced_book(pair, book, 140 + offset)
+        for offset, book in enumerate(
+            ("gtbets", "onexbet", "sport888", "betfair_ex_eu", "unibet_nl")
+        )
+    ]
+    embeds = picks_embeds(slip, pairs=[pair, runner, *offshore], simulations=simulations)
     assert len(embeds) == 1
     embed = embeds[0]
     assert embed["title"] == "NBA Model Picks — 2024-11-20"
@@ -328,6 +342,8 @@ def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
     assert featured["inline"] is False
     text = featured["value"]
     assert "**Detroit Pistons +3.5 (-108 @ FanDuel, -112 BetMGM)**" in text
+    for book in ("gtbets", "onexbet", "sport888", "betfair_ex_eu", "unibet_nl"):
+        assert book not in text.casefold()
     assert "**1.45u** • **Confidence:** High" in text
     assert "EV 5.00%" in text
     assert text.count("**Sim Proj:** DET 108.4 - ORL 110.1 | Total: 218.5") == 1
@@ -659,8 +675,9 @@ def test_zero_bet_slate_posts_one_line_and_keeps_picks_silent(
     assert description.startswith("No +EV bets found.")
     assert "NBA Model Picks" not in description
     assert len(description) <= 4096
-    assert "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)" in description
-    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
+    header = "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)"
+    assert f"{header}\n`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)" in description
+    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n`Jaylen Brown`" in description
     assert "`Derrick White`" in description
     assert "Jrue Holiday" not in description
     assert "Spread BOS" not in description
@@ -694,7 +711,15 @@ def test_empty_slate_is_one_message_even_with_many_games(monkeypatch: pytest.Mon
     assert len(description) <= 3950
     assert len(description) <= 4096
     assert description.count("**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)") == 11
-    assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
+    block = (
+        "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)\n"
+        "`Joel Embiid` 28.0p / 10.0r / 4.0a / 2.0 3m (**42.0 PRA**)\n"
+        "`Tyrese Maxey` 24.0p / 4.0r / 6.0a / 2.0 3m (**34.0 PRA**)\n"
+        "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)\n"
+        "`Jaylen Brown` 20.0p / 5.0r / 3.0a / 2.0 3m (**28.0 PRA**)"
+    )
+    assert block in description
+    assert f"{block}\n\n**PHI @ BOS**" in description
     assert description.count("`Jaylen Brown`") == 11
     assert "Derrick White" not in description
     assert "Paul George" not in description
@@ -1105,6 +1130,31 @@ def _offer(side: Side, name: str, american: int, line: float) -> BookOutcome:
         american=american,
         decimal=american_to_decimal(american),
         p_raw=implied_from_american(american),
+    )
+
+
+def _priced_book(pair: MarketPair, book: str, away_american: int) -> MarketPair:
+    """Same spread at ``book``, with the away price replaced."""
+    outcomes = []
+    for outcome in pair.outcomes:
+        american = away_american if outcome.side is Side.away else outcome.american
+        decimal = american_to_decimal(american or -110)
+        outcomes.append(
+            outcome.model_copy(
+                update={
+                    "book": book,
+                    "american": american,
+                    "decimal": decimal,
+                    "p_raw": 1.0 / decimal,
+                }
+            )
+        )
+    return pair.model_copy(
+        update={
+            "book": book,
+            "outcomes": outcomes,
+            "overround": outcomes[0].p_raw + outcomes[1].p_raw - 1.0,
+        }
     )
 
 
