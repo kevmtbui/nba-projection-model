@@ -145,17 +145,24 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     chart = reports / "date=2024-11-20" / "slate_projections.png"
     assert f"chart={chart}" in output
     assert chart.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert len(seen) >= 1
-    assert all(str(request.url) == WEBHOOK for request in seen)
-    for request in seen:
-        assert request.headers["content-type"].startswith("application/json")
-        assert b"slate_projections.png" not in request.content
-        assert b"\x89PNG" not in request.content
-        assert b'name="files[0]"' not in request.content
-        assert b"$10,000.00" not in request.content
-        assert b" | Total " not in request.content
-    assert b"NBA Slate 2024-11-20" in seen[0].content
-    assert any(b"PRA" in request.content and b"PTS" in request.content for request in seen[1:])
+    assert len(seen) == 1
+    assert str(seen[0].url) == WEBHOOK
+    request = seen[0]
+    assert request.headers["content-type"].startswith("application/json")
+    assert b"slate_projections.png" not in request.content
+    assert b"\x89PNG" not in request.content
+    assert b'name="files[0]"' not in request.content
+    assert b"files[" not in request.content
+    assert b"$10,000.00" not in request.content
+    assert b" | Total " not in request.content
+    body = json.loads(request.content)
+    assert body["files"] == []
+    assert len(body["embeds"]) == 1
+    description = body["embeds"][0]["description"]
+    assert body["embeds"][0]["title"] == "NBA Model Output — 2024-11-20"
+    assert description.startswith("**Bets:")
+    assert "PRA" in description
+    assert len(description) <= 4096
 
 
 def test_run_discord_posts_charts_privately_and_picks_publicly(
@@ -200,21 +207,22 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
             client=client,
         )
     assert code == 0
-    assert str(seen[-1].url) == PICKS
-    assert all(str(request.url) == WEBHOOK for request in seen[:-1])
-    assert len(seen) >= 2
+    assert [str(request.url) for request in seen] == [WEBHOOK, PICKS]
+    private = seen[0]
     public = seen[-1]
-    for private in seen[:-1]:
-        assert private.headers["content-type"].startswith("application/json")
-        assert b"\x89PNG" not in private.content
-        assert b"slate_projections.png" not in private.content
-        assert b"slate_edges.png" not in private.content
-        private_body = json.loads(private.content)
-        assert private_body["embeds"] == []
-        assert len(private_body["content"]) <= 2000
-        assert " | Total " not in private_body["content"]
-    assert json.loads(seen[0].content)["content"].startswith("NBA Slate 2024-11-20 | Bets:")
-    assert any("PRA" in json.loads(request.content)["content"] for request in seen[1:-1])
+    assert private.headers["content-type"].startswith("application/json")
+    assert b"\x89PNG" not in private.content
+    assert b"slate_projections.png" not in private.content
+    assert b"slate_edges.png" not in private.content
+    assert b"files[" not in private.content
+    private_body = json.loads(private.content)
+    assert private_body["files"] == []
+    assert len(private_body["embeds"]) == 1
+    private_text = private_body["embeds"][0]["description"]
+    assert private_text.startswith("**Bets:")
+    assert "PRA" in private_text
+    assert len(private_text) <= 4096
+    assert " | Total " not in private_text
     assert public.headers["content-type"].startswith("application/json")
     assert "NBA Model Picks — 2024-11-20".encode() in public.content
     assert b"1u = 1% bankroll" in public.content
@@ -248,9 +256,8 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
             ],
             client=client,
         ) == 0
-    assert seen
-    assert all(str(request.url) == WEBHOOK for request in seen)
-    assert json.loads(seen[0].content)["content"].startswith("NBA Slate 2024-11-20 | Bets:")
+    assert [str(request.url) for request in seen] == [WEBHOOK]
+    assert json.loads(seen[0].content)["embeds"][0]["description"].startswith("**Bets:")
 
 
 def test_empty_offline_slate_stays_a_slip(

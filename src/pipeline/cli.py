@@ -230,7 +230,7 @@ def _table(headers: list[str], rows: list[list[object]]) -> str:
 
 
 def _discord_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--discord", action="store_true", help="Post the compact slate slip")
+    parser.add_argument("--discord", action="store_true", help="Post the model output embed")
     parser.add_argument("--discord-url", default=None, help="Webhook URL override")
 
 

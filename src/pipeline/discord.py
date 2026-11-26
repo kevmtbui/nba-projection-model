@@ -2,12 +2,12 @@
 
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
-``DISCORD_WEBHOOK_URL`` gets plain text only. The first message is the
-condensed slip. Following messages are the simulated rotation for each game:
-a score header, then up to four players per team at 20 minutes or more, with
-points, rebounds, assists, threes, and PRA. Those messages stay at or under
-1,900 characters and split on newlines. Chart PNGs stay on disk. HTTP 429
-waits ``retry_after`` seconds, then tries again.
+``DISCORD_WEBHOOK_URL`` gets one embed: the recommended bets, then each
+simulated game with the top rotation (points, rebounds, assists, threes, and
+PRA). The description stays at or under 3,950 characters by trimming that
+rotation, and the post is never split into a second message. A slate with no
+games is one plain-text line. Chart PNGs stay on disk. HTTP 429 waits
+``retry_after`` seconds, then tries again.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the
 unit-sized member card there only when that URL is set, differs from
@@ -34,7 +34,6 @@ import httpx
 from src.features.schema import MatchupSlate
 from src.markets.schema import MarketKey, MarketPair, Side
 from src.pipeline.boxscore import (
-    DISPLAY_LIMIT,
     DISPLAY_MINUTES,
     PlayerAverage,
     compact_player_line,
@@ -53,8 +52,8 @@ API_MESSAGES = "https://discord.com/api/v10/channels/{channel_id}/messages"
 
 _MAX_EMBEDS = 10
 _MAX_CHARS = 6000
-_MAX_CONTENT = 2000
-_PLAYER_CHUNK = 1900
+_DESC_LIMIT = 4096
+_DESC_BUDGET = 3950
 _MAX_FIELD = 1024
 _MAX_FILES = 10
 _NAME_WIDTH = 22
@@ -149,31 +148,26 @@ def post_slip(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
 ) -> httpx.Response:
-    """POST the private slip, then the simulated player lines.
+    """POST one model-output embed: recommended bets, then player lines.
 
     ``files`` is accepted and ignored, so chart PNGs are never uploaded.
-    Each body is ``{"content": text, "embeds": []}``. The slip is the first
-    message. Player lines follow in chunks of at most 1,900 characters,
-    split on newlines. A slip longer than 2,000 characters keeps whole lines
-    and drops the tail.
+    The body is one embed, ``NBA Model Output — {date}``. Players start at
+    three per team and drop toward one per game until the description is at
+    or under 3,950 characters. A slate with no games is one plain-text line.
+    The post is a single message.
     """
     del files
-    messages = [_slate_message(slip, pairs=pairs, slate=slate)]
-    messages.extend(
-        _player_messages(simulations, pairs=pairs, slate=slate)
+    payload = _model_output_payload(
+        slip,
+        simulations=simulations,
+        slate=slate,
+        pairs=pairs,
     )
     target, headers = _route(url)
     owns = client is None
     http = client if client is not None else httpx.Client(timeout=10.0)
     try:
-        first: httpx.Response | None = None
-        for text in messages:
-            response = _send(http, target, _content_payload(text), headers)
-            if first is None:
-                first = response
-        if first is None:
-            raise DiscordError("nothing to post")
-        return first
+        return _send(http, target, payload, headers)
     finally:
         if owns:
             http.close()
@@ -212,16 +206,6 @@ def extra_picks_webhook(main_url: str | None = None) -> str | None:
 
 def _normalize_webhook(url: str | None) -> str:
     return (url or "").strip().rstrip("/")
-
-
-def _content_payload(text: str) -> dict[str, Any]:
-    """Plain-text Discord body. Embeds and file attachments stay empty."""
-    if len(text) > _MAX_CONTENT:
-        clipped = text[:_MAX_CONTENT]
-        if "\n" in clipped:
-            clipped = clipped.rsplit("\n", 1)[0]
-        text = clipped
-    return {"content": text, "embeds": []}
 
 
 def picks_embeds(
@@ -330,25 +314,104 @@ def post_embeds(
             http.close()
 
 
-def _player_messages(
-    simulations: SlateSimulation | None,
-    *,
-    pairs: Sequence[MarketPair] = (),
-    slate: MatchupSlate | None = None,
-) -> list[str]:
-    """Player box lines, split so each Discord message stays within 1,900 characters."""
-    return _newline_chunks(_player_projection_text(simulations, pairs=pairs, slate=slate), _PLAYER_CHUNK)
+_ROTATION_PLANS = (
+    ("team", 3),
+    ("team", 2),
+    ("team", 1),
+    ("game", 2),
+    ("game", 1),
+)
 
 
-def _player_projection_text(
-    simulations: SlateSimulation | None,
+def _model_output_payload(
+    slip: BetSlip,
     *,
-    pairs: Sequence[MarketPair] = (),
-    slate: MatchupSlate | None = None,
+    simulations: SlateSimulation | None,
+    slate: MatchupSlate | None,
+    pairs: Sequence[MarketPair],
+) -> dict[str, Any]:
+    """One embed when games are scheduled, otherwise one plain-text line."""
+    day = _output_day(slip, simulations, slate)
+    if not _has_scheduled_games(simulations, slate):
+        return {
+            "content": f"NBA Model Output {day} | No games scheduled.",
+            "embeds": [],
+        }
+    return {
+        "embeds": [
+            {
+                "title": f"NBA Model Output — {day}",
+                "description": _model_description(
+                    slip,
+                    simulations=simulations,
+                    slate=slate,
+                    pairs=pairs,
+                ),
+                "color": _COLOR,
+            }
+        ],
+        "files": [],
+    }
+
+
+def _output_day(
+    slip: BetSlip,
+    simulations: SlateSimulation | None,
+    slate: MatchupSlate | None,
+) -> str:
+    day = slip.target_date
+    if day is None and simulations is not None:
+        day = simulations.target_date
+    if day is None and slate is not None:
+        day = slate.target_date
+    return "n/a" if day is None else day.isoformat()
+
+
+def _has_scheduled_games(
+    simulations: SlateSimulation | None,
+    slate: MatchupSlate | None,
+) -> bool:
+    if simulations is not None and simulations.games:
+        return True
+    return slate is not None and bool(slate.games)
+
+
+def _model_description(
+    slip: BetSlip,
+    *,
+    simulations: SlateSimulation | None,
+    slate: MatchupSlate | None,
+    pairs: Sequence[MarketPair],
+) -> str:
+    """Bets, then projections. Trim the rotation until the text fits in one embed."""
+    bets = _bets_block(slip, pairs=pairs, slate=slate)
+    if simulations is None or not simulations.games:
+        return _clip_lines(bets, _DESC_LIMIT)
+    chosen = bets
+    for mode, limit in _ROTATION_PLANS:
+        projections = _projection_text(
+            simulations,
+            pairs=pairs,
+            slate=slate,
+            mode=mode,
+            limit=limit,
+        )
+        text = f"{bets}\n\n{projections}" if projections else bets
+        chosen = text
+        if len(text) <= _DESC_BUDGET:
+            return text
+    return _clip_lines(chosen, _DESC_LIMIT)
+
+
+def _projection_text(
+    simulations: SlateSimulation,
+    *,
+    pairs: Sequence[MarketPair],
+    slate: MatchupSlate | None,
+    mode: str,
+    limit: int,
 ) -> str:
     """One score header per game, then the top rotation sorted by PRA."""
-    if simulations is None or not simulations.games:
-        return ""
     boxes = {box.game_id: box for box in game_boxes(simulations, slate, pairs)}
     matchups = _slate_matchups(pairs, slate)
     blocks: list[str] = []
@@ -360,76 +423,73 @@ def _player_projection_text(
         key = _game_key(game_id) or game_id
         away, home = matchups.get(key, ("AWY", "HME"))
         lines = [_matchup_header(game, away, home)]
-        for team, side in ((away, box.away), (home, box.home)):
-            lines.extend(_player_stat_line(player, team) for player in _rotation_by_pra(side.players))
-        if len(lines) == 1:
-            continue
+        if mode == "game":
+            pool = (*box.away.players, *box.home.players)
+            lines.extend(_player_stat_line(player) for player in _rotation_by_pra(pool, limit))
+        else:
+            for side in (box.away, box.home):
+                lines.extend(
+                    _player_stat_line(player) for player in _rotation_by_pra(side.players, limit)
+                )
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
 
 def _matchup_header(game: GameSimulation, away: str, home: str) -> str:
-    return f"{away}@{home} ({game.away_total.mean:.1f} - {game.home_total.mean:.1f})"
+    away_score = f"{game.away_total.mean:.1f}"
+    home_score = f"{game.home_total.mean:.1f}"
+    total = f"{game.total.mean:.1f}"
+    return f"**{away} @ {home}** (`{away_score} - {home_score}` | Tot `{total}`)"
 
 
-def _rotation_by_pra(players: Sequence[PlayerAverage]) -> tuple[PlayerAverage, ...]:
-    """Up to four players at 20 minutes or more, highest PRA first."""
+def _rotation_by_pra(players: Sequence[PlayerAverage], limit: int) -> tuple[PlayerAverage, ...]:
+    """Players at 20 minutes or more, highest PRA first, clipped to ``limit``."""
     kept = [player for player in players if player.minutes + 1e-9 >= DISPLAY_MINUTES]
     kept.sort(key=lambda player: (-player.pra, -player.points, player.player_name.casefold(), player.player_id))
-    return tuple(kept[:DISPLAY_LIMIT])
+    return tuple(kept[:limit])
 
 
-def _player_stat_line(player: PlayerAverage, team: str) -> str:
+def _player_stat_line(player: PlayerAverage) -> str:
     return (
-        f"{player.player_name} ({team}): "
-        f"{player.points:.1f} PTS | {player.rebounds:.1f} REB | "
-        f"{player.assists:.1f} AST | {player.fg3m:.1f} 3PM | {player.pra:.1f} PRA"
+        f"`{player.player_name}` "
+        f"{player.points:.1f}p / {player.rebounds:.1f}r / {player.assists:.1f}a / "
+        f"{player.fg3m:.1f} 3m (**{player.pra:.1f} PRA**)"
     )
 
 
-def _newline_chunks(text: str, limit: int) -> list[str]:
-    """Split ``text`` on newlines so every chunk is at most ``limit`` characters."""
-    if not text:
-        return []
-    chunks: list[str] = []
-    current: list[str] = []
-    for raw in text.split("\n"):
-        line = raw if len(raw) <= limit else raw[:limit]
-        if not line and not current:
-            continue
-        if current and len("\n".join([*current, line])) > limit:
-            chunks.append("\n".join(current))
-            current = []
-            if not line:
-                continue
-        current.append(line)
-    if current:
-        chunks.append("\n".join(current))
-    return chunks
-
-
-def _slate_message(
+def _bets_block(
     slip: BetSlip,
     *,
     pairs: Sequence[MarketPair] = (),
     slate: MatchupSlate | None = None,
 ) -> str:
-    """One header and one bet line, or the empty-slate sentence."""
-    day = "n/a" if slip.target_date is None else slip.target_date.isoformat()
+    """Bold stake header and one bullet per bet, or the empty-slate sentence."""
     if not slip.bets:
-        return f"NBA Slate {day} | No +EV bets found."
+        return "No +EV bets found."
     header = (
-        f"NBA Slate {day} | Bets: {len(slip.bets)} | "
+        f"**Bets: {len(slip.bets)} | "
         f"Staked: {_compact_dollars(slip.slate_stake_amount)} ({_compact_pct(slip.slate_stake_pct)}) | "
-        f"Exp Profit: {_compact_dollars(slip.expected_profit, signed=True)}"
+        f"Exp Profit: {_compact_dollars(slip.expected_profit, signed=True)}**"
     )
     matchups = _slate_matchups(pairs, slate)
     ordered = sorted(enumerate(slip.bets), key=lambda item: (-item[1].ev, -item[1].edge, item[0]))
-    lines = [
-        _bet_line(bet, matchups.get(bet.game_id, ("AWY", "HME")))
-        for _index, bet in ordered
-    ]
+    lines: list[str] = []
+    for _index, bet in ordered:
+        teams = matchups.get(bet.game_id)
+        if teams is None:
+            teams = matchups.get(_game_key(bet.game_id) or "", ("AWY", "HME"))
+        lines.append(_bet_line(bet, teams))
     return "\n".join([header, *lines])
+
+
+def _clip_lines(text: str, limit: int) -> str:
+    """Keep whole lines inside ``limit`` so one embed never becomes a second post."""
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    if "\n" in clipped:
+        clipped = clipped.rsplit("\n", 1)[0]
+    return clipped
 
 
 def _slate_matchups(
@@ -468,7 +528,7 @@ def _game_key(game_id: str | None) -> str | None:
 def _bet_line(bet: BetRecommendation, teams: tuple[str, str]) -> str:
     away, home = teams
     return (
-        f"- {away}@{home} | {_market_label(bet, away, home)} @ {bet.decimal_odds:.2f} "
+        f"• {away}@{home} | {_market_label(bet, away, home)} @ {bet.decimal_odds:.2f} "
         f"({_book_name(bet.book)}) | {_compact_dollars(bet.stake_amount)} "
         f"({_compact_pct(bet.stake_pct)}) | EV {_compact_pct(bet.ev, signed=True)} | "
         f"Edge {_compact_pct(bet.edge, signed=True)}"
