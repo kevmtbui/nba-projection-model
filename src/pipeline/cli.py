@@ -12,7 +12,7 @@ import httpx
 from src.config import REPORTS_DIR
 from src.markets import load_snapshot, normalize
 from src.pipeline.boxscore import format_player_box_scores
-from src.pipeline.discord import extra_picks_webhook, post_picks, post_report, post_slip
+from src.pipeline.discord import extra_picks_webhook, post_picks, post_pretip_alert, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
 from src.pipeline.runner import pretip_check, run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     check = sub.add_parser(
         "pretip-check",
         parents=[common],
-        help="Rerun the slate when a player is newly ruled Out",
+        help="Rerun the slate when a rotation player is newly ruled Out",
     )
     check.add_argument("--date", required=True, type=_parse_date)
     check.add_argument("--bankroll", type=float, default=10_000.0)
@@ -209,24 +209,19 @@ def _run_pretip(args: argparse.Namespace, lake: ParquetLake, client: httpx.Clien
         if table:
             print()
             print(table)
-    if _wants_discord(args, client):
-        post_slip(
+    if _wants_discord(args, client) and result.notify:
+        post_pretip_alert(
             priced.slip,
+            result.unlocked,
+            result.affected_games,
+            notice=result.notice,
             url=args.discord_url,
             client=client,
             simulations=priced.simulations,
             slate=priced.slate,
             pairs=priced.pairs,
+            picks_url=extra_picks_webhook(args.discord_url),
         )
-        picks_url = extra_picks_webhook(args.discord_url)
-        if picks_url:
-            post_picks(
-                priced.slip,
-                url=picks_url,
-                client=client,
-                pairs=priced.pairs,
-                simulations=priced.simulations,
-            )
     return 0
 
 

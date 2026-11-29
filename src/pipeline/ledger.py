@@ -589,11 +589,29 @@ def _labels(tricode: object, full_name: str | None) -> frozenset[str]:
 
 
 def _entity(lake: ParquetLake, entity: str, target_date: date) -> pl.DataFrame | None:
+    """One date from a hive entity.
+
+    Partitions written before ``is_cup_game`` existed omit that column. The
+    canonical file schema inserts it as null, and any column that only a later
+    partition carries is ignored, so the scan does not raise ``SchemaError``.
+    """
     paths = [str(path) for path in lake.glob(entity)]
     if not paths:
         return None
+    from src.features.io import _FILE_SCHEMA, _HIVE_SCHEMA
+
+    schema = _FILE_SCHEMA.get(entity)
     frame = (
-        pl.scan_parquet(paths, hive_partitioning=True)
+        pl.scan_parquet(
+            paths,
+            schema=schema,
+            hive_partitioning=True,
+            hive_schema=_HIVE_SCHEMA if schema is not None else None,
+            missing_columns="insert",
+            extra_columns="ignore",
+            cache=False,
+            glob=False,
+        )
         .filter(pl.col("game_date") == target_date)
         .collect()
     )

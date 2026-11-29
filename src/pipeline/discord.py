@@ -16,6 +16,11 @@ unit-sized member card there only when that URL is set, differs from
 ``DISCORD_WEBHOOK_URL``, and the slip has at least one bet. ``grade`` and
 ``report`` stay on the tracking route. That card pages at 20 bets under
 Discord's 25-field cap.
+
+A pre-tip scratch does not post that slate again. ``post_pretip_alert``
+sends only the unlocked tickets, and the model-output message keeps the PRA
+block for the scratched matchup. The embed title is
+``Late Scratch Alert ({player} OUT) — {date}``.
 """
 
 from __future__ import annotations
@@ -45,7 +50,7 @@ from src.pipeline.boxscore import (
 )
 from src.pipeline.schema import LedgerReport
 from src.simulation.schema import GameSimulation, SlateSimulation
-from src.sizing.schema import BetRecommendation, BetSlip
+from src.sizing.schema import BetRecommendation, BetSlip, Exposure, GameExposure
 
 WEBHOOK_ENV = "DISCORD_WEBHOOK_URL"
 PICKS_WEBHOOK_ENV = "DISCORD_PICKS_WEBHOOK_URL"
@@ -155,6 +160,8 @@ def post_slip(
     simulations: SlateSimulation | None = None,
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
+    notice: str | None = None,
+    game_ids: Sequence[str] | None = None,
 ) -> httpx.Response:
     """POST one model-output message: recommended bets, then player lines.
 
@@ -164,6 +171,9 @@ def post_slip(
     minutes or more, highest PRA first, away then home. A slate that would
     pass 5,850 characters shortens that list, starting at four per team.
     A slate with no games is one plain-text line. The post is a single message.
+    ``notice`` titles a pre-tip scratch update
+    ``Late Scratch Alert ({notice}) — {date}``, for example
+    ``Jalen Brunson OUT``. ``game_ids`` keeps the PRA block to those matchups.
     """
     del files
     payload = _model_output_payload(
@@ -171,6 +181,8 @@ def post_slip(
         simulations=simulations,
         slate=slate,
         pairs=pairs,
+        notice=notice,
+        game_ids=game_ids,
     )
     target, headers = _route(url)
     owns = client is None
@@ -217,11 +229,86 @@ def _normalize_webhook(url: str | None) -> str:
     return (url or "").strip().rstrip("/")
 
 
+def narrow_slip(slip: BetSlip, bets: Sequence[BetRecommendation]) -> BetSlip:
+    """A slip that carries ``bets`` and nothing else. Totals are rebuilt from them."""
+    chosen = list(bets)
+    grouped: dict[str, list[BetRecommendation]] = {}
+    for bet in chosen:
+        grouped.setdefault(bet.game_id, []).append(bet)
+    prior = {game.game_id: game.exposure for game in slip.games}
+    games = [
+        GameExposure(
+            game_id=game_id,
+            stake_pct=sum(bet.stake_pct for bet in rows),
+            n_bets=len(rows),
+            exposure=prior.get(game_id, Exposure.independent),
+        )
+        for game_id, rows in grouped.items()
+    ]
+    return BetSlip(
+        target_date=slip.target_date,
+        bankroll=slip.bankroll,
+        config=slip.config,
+        bets=chosen,
+        slate_stake_pct=sum(bet.stake_pct for bet in chosen),
+        slate_stake_amount=sum(bet.stake_amount for bet in chosen),
+        expected_profit=sum(bet.expected_profit for bet in chosen),
+        games=games,
+    )
+
+
+def post_pretip_alert(
+    slip: BetSlip,
+    unlocked: Sequence[BetRecommendation],
+    affected_games: Sequence[str],
+    *,
+    notice: str | None = None,
+    url: str | None = None,
+    client: httpx.Client | None = None,
+    simulations: SlateSimulation | None = None,
+    slate: MatchupSlate | None = None,
+    pairs: Sequence[MarketPair] = (),
+    picks_url: str | None = None,
+) -> httpx.Response | None:
+    """POST the late-scratch delta. An empty ``unlocked`` list sends nothing.
+
+    The model-output webhook gets the new tickets and the PRA block for
+    ``affected_games`` only. The picks webhook, when ``picks_url`` is set,
+    gets those same tickets and no other game.
+    """
+    if not unlocked:
+        return None
+    posted = narrow_slip(slip, unlocked)
+    limited_sims = _limit_simulations(simulations, affected_games)
+    limited_slate = _limit_slate(slate, affected_games)
+    response = post_slip(
+        posted,
+        url=url,
+        client=client,
+        simulations=limited_sims,
+        slate=limited_slate,
+        pairs=pairs,
+        notice=notice,
+        game_ids=affected_games,
+    )
+    if picks_url:
+        post_picks(
+            posted,
+            url=picks_url,
+            client=client,
+            pairs=pairs,
+            simulations=limited_sims,
+            notice=notice,
+        )
+    return response
+
+
 def picks_embeds(
     slip: BetSlip,
     *,
     pairs: Sequence[MarketPair] = (),
     simulations: SlateSimulation | None = None,
+    notice: str | None = None,
 ) -> list[dict[str, Any]]:
     """Member card. Stakes are units (1u = 1% of bankroll), not dollars.
 
@@ -232,7 +319,7 @@ def picks_embeds(
     """
     cards = _game_cards(pairs, simulations)
     fields = _slate_fields(slip, cards, pairs)
-    title = _picks_title(slip)
+    title = _picks_title(slip, notice)
     summary = _picks_summary(slip)
     chunks = _chunk_picks(title, summary, fields)
     total = len(chunks)
@@ -250,6 +337,7 @@ def post_picks(
     client: httpx.Client | None = None,
     pairs: Sequence[MarketPair] = (),
     simulations: SlateSimulation | None = None,
+    notice: str | None = None,
 ) -> httpx.Response | None:
     """POST the member card. Charts and the ledger stay on the tracking route.
 
@@ -259,7 +347,7 @@ def post_picks(
     """
     if not slip.bets:
         return None
-    embeds = picks_embeds(slip, pairs=pairs, simulations=simulations)
+    embeds = picks_embeds(slip, pairs=pairs, simulations=simulations, notice=notice)
     if not embeds:
         raise DiscordError("nothing to post")
     target = (url or picks_webhook() or "").strip()
@@ -329,23 +417,85 @@ def _model_output_payload(
     simulations: SlateSimulation | None,
     slate: MatchupSlate | None,
     pairs: Sequence[MarketPair],
+    notice: str | None = None,
+    game_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """One message when games are scheduled, otherwise one plain-text line."""
+    """One message when games are scheduled, otherwise one plain-text line.
+
+    ``game_ids`` drops every other matchup before the PRA blocks are built.
+    A scratch notice that still has bets posts those bets even when the
+    remaining slate has no simulated game.
+    """
+    simulations = _limit_simulations(simulations, game_ids)
+    slate = _limit_slate(slate, game_ids)
     day = _output_day(slip, simulations, slate)
+    label = _notice_text(notice)
     if not _has_scheduled_games(simulations, slate):
-        return {
-            "content": f"NBA Model Output {day} | No games scheduled.",
-            "embeds": [],
-        }
-    return {
+        if label and slip.bets:
+            payload: dict[str, Any] = {
+                "embeds": _model_output_embeds(
+                    slip,
+                    simulations=simulations,
+                    slate=slate,
+                    pairs=pairs,
+                    notice=label,
+                ),
+                "files": [],
+                "content": label,
+            }
+            return payload
+        content = f"NBA Model Output {day} | No games scheduled."
+        if label:
+            content = f"{label}\n{content}"
+        return {"content": content, "embeds": []}
+    payload = {
         "embeds": _model_output_embeds(
             slip,
             simulations=simulations,
             slate=slate,
             pairs=pairs,
+            notice=label,
         ),
         "files": [],
     }
+    if label:
+        payload["content"] = label
+    return payload
+
+
+def _limit_simulations(
+    simulations: SlateSimulation | None,
+    game_ids: Sequence[str] | None,
+) -> SlateSimulation | None:
+    """Keep ``game_ids``. ``None`` leaves the full slate in place."""
+    if simulations is None or game_ids is None:
+        return simulations
+    allowed = {_game_key(game_id) for game_id in game_ids}
+    allowed.discard(None)
+    games = {
+        game_id: game
+        for game_id, game in simulations.games.items()
+        if _game_key(game_id) in allowed
+    }
+    if len(games) == len(simulations.games):
+        return simulations
+    return simulations.model_copy(update={"games": games})
+
+
+def _limit_slate(slate: MatchupSlate | None, game_ids: Sequence[str] | None) -> MatchupSlate | None:
+    """Keep ``game_ids``. ``None`` leaves the full slate in place."""
+    if slate is None or game_ids is None:
+        return slate
+    allowed = {_game_key(game_id) for game_id in game_ids}
+    allowed.discard(None)
+    games = {
+        game_id: matchup
+        for game_id, matchup in slate.games.items()
+        if _game_key(game_id) in allowed or _game_key(matchup.game_id) in allowed
+    }
+    if len(games) == len(slate.games):
+        return slate
+    return slate.model_copy(update={"games": games})
 
 
 def _output_day(
@@ -370,15 +520,24 @@ def _has_scheduled_games(
     return slate is not None and bool(slate.games)
 
 
+def _notice_text(notice: str | None) -> str | None:
+    if notice is None:
+        return None
+    text = " ".join(notice.split())
+    return text or None
+
+
 def _model_output_embeds(
     slip: BetSlip,
     *,
     simulations: SlateSimulation | None,
     slate: MatchupSlate | None,
     pairs: Sequence[MarketPair],
+    notice: str | None = None,
 ) -> list[dict[str, Any]]:
     """Bets, then each game. Shorten the rotation until one message can hold it."""
-    title = f"NBA Model Output — {_output_day(slip, simulations, slate)}"
+    day = _output_day(slip, simulations, slate)
+    title = _scratch_title(day, notice) if notice else f"NBA Model Output — {day}"
     bets = _bets_block(slip, pairs=pairs, slate=slate)
     if simulations is None or not simulations.games:
         return [_output_embed(title, _clip_lines(bets, _OUTPUT_DESC_BUDGET))]
@@ -1018,8 +1177,19 @@ _BOOK_NAMES = {
 }
 
 
-def _picks_title(slip: BetSlip) -> str:
+def _scratch_title(day: str, notice: str | None) -> str:
+    """Late-scratch embed title. ``notice`` is already ``{Player} OUT``."""
+    label = _notice_text(notice)
+    if label:
+        return f"Late Scratch Alert ({label}) — {day}"
+    return f"Late Scratch Alert — {day}"
+
+
+def _picks_title(slip: BetSlip, notice: str | None = None) -> str:
     day = "n/a" if slip.target_date is None else slip.target_date.isoformat()
+    label = _notice_text(notice)
+    if label:
+        return _scratch_title(day, label)
     return f"NBA Model Picks — {day}"
 
 

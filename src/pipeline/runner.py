@@ -8,7 +8,7 @@ path was passed in.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -30,14 +30,16 @@ from src.ingestion.injuries import (
     pretip_handled_path,
     write_injuries,
 )
-from src.pipeline.ledger import record_slip
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
+from src.markets.config import LINE_ATOL
 from src.markets.schema import EdgeBook, MarketPair, OddsSnapshot
+from src.pipeline.ledger import Ledger, record_slip
+from src.pipeline.schema import BetRecord
 from src.simulation import simulate_slate
 from src.simulation.config import N_SIMS
 from src.simulation.schema import SlateSimulation
 from src.sizing import size_book
-from src.sizing.schema import BetSlip, SizingConfig
+from src.sizing.schema import BetRecommendation, BetSlip, SizingConfig
 from src.storage import ParquetLake
 
 _InjurySource = pl.DataFrame | pl.LazyFrame | str | Path | None
@@ -218,13 +220,28 @@ def _injury_source(
     return written
 
 
+# A late scratch reruns the slate only for a player the afternoon projection
+# treated as part of the rotation. A 0-minute two-way does not.
+ROTATION_MINUTES = 18.0
+ROTATION_USAGE_DEPTH = 6
+# Discord repeats a selection already on the ledger only when the scratch
+# lifts its EV by at least three percentage points.
+EV_JUMP = 0.03
+
+
 @dataclass(frozen=True)
 class PretipCheck:
     """Result of a late-scratch check against the afternoon injury snapshot.
 
-    ``reran`` is true only when at least one player is newly ``Out``. The
-    ledger write goes through ``record_slip``, which skips tickets already
-    stored for the same slate. ``run`` is the priced slate when a rerun happened.
+    ``reran`` is true only when a rotation player is newly ``Out``. Rotation
+    means at least ``ROTATION_MINUTES`` projected minutes, or a top-6 usage
+    rank on that player's team in the afternoon run. ``notify`` is true only
+    when that rerun has a +EV ticket to send. ``unlocked`` is that delta:
+    a ``(game_id, market, selection)`` not already on the ledger, or the same
+    selection whose EV rose by at least ``EV_JUMP``. Selection is the side,
+    the line, and the subject. The book is not part of it. ``affected_games``
+    is the matchup of each scratched player. ``notice`` names those players
+    so Discord can title a late-scratch alert instead of reposting the slate.
     """
 
     target_date: date
@@ -232,6 +249,10 @@ class PretipCheck:
     reran: bool
     recorded: int
     run: SlateRun | None = None
+    notify: bool = False
+    notice: str | None = None
+    unlocked: tuple[BetRecommendation, ...] = ()
+    affected_games: tuple[str, ...] = ()
 
 
 def pretip_check(
@@ -251,14 +272,19 @@ def pretip_check(
     slate: MatchupSlate | None = None,
     runner: Callable[..., SlateRun] = run_slate,
     persist: Callable[..., list] = record_slip,
+    rotation: pl.DataFrame | None = None,
 ) -> PretipCheck:
-    """Re-fetch injuries and rerun only when a new player is ruled Out.
+    """Re-fetch injuries and rerun only when a rotation player is newly Out.
 
     The baseline is the afternoon snapshot written by the 3:30 PM run. A
     player who was already Out does not trigger a rerun, and a player id
     already handled by an earlier pre-tip check is skipped so the 6:35 PM
-    pass does not post the same scratch twice. Any new Out, including a
-    top-minute starter, refreshes the simulation, the prices, and the ledger.
+    pass does not post the same scratch twice. A new Out reruns only when the
+    afternoon projection had that player at ``ROTATION_MINUTES`` or in the
+    top ``ROTATION_USAGE_DEPTH`` of that player's team usage. Discord is told
+    about a +EV ticket whose ``(game_id, market, selection)`` is not already
+    stored for ``target_date``, or whose EV rose by at least ``EV_JUMP``.
+    ``affected_games`` is only the matchup of each scratched player.
     """
     store = lake or ParquetLake()
     baseline, have_baseline = _afternoon_baseline(target_date, injuries_root)
@@ -278,6 +304,17 @@ def pretip_check(
             reran=False,
             recorded=0,
         )
+    rotation_frame = _rotation_table(store, target_date, baseline, rotation)
+    names = _player_names(rotation_frame, current_frame)
+    material = tuple(player_id for player_id in pending if player_id in _rotation_player_ids(rotation_frame))
+    if not material:
+        _mark_handled(target_date, injuries_root, pending)
+        return PretipCheck(
+            target_date=target_date,
+            new_outs=(),
+            reran=False,
+            recorded=0,
+        )
     priced = runner(
         target_date,
         bankroll,
@@ -290,6 +327,7 @@ def pretip_check(
         injuries=written,
         cup=cup,
     )
+    unlocked = _unlocked_bets(priced.slip, target_date, ledger)
     inserted: list = []
     if record:
         inserted = persist(
@@ -298,14 +336,237 @@ def pretip_check(
             placed_at=datetime.now(timezone.utc),
             root=ledger,
         )
+    notify = bool(unlocked)
     _mark_handled(target_date, injuries_root, pending)
     return PretipCheck(
         target_date=target_date,
-        new_outs=pending,
+        new_outs=material,
         reran=True,
         recorded=len(inserted),
         run=priced,
+        notify=notify,
+        notice=_scratch_notice(material, names) if notify else None,
+        unlocked=tuple(unlocked) if notify else (),
+        affected_games=_affected_game_ids(priced, material, rotation_frame, current_frame) if notify else (),
     )
+
+
+def _rotation_table(
+    lake: ParquetLake,
+    target_date: date,
+    baseline: pl.DataFrame | None,
+    override: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Afternoon minutes and usage. An explicit frame wins, then the lake priors.
+
+    Priors are built from the afternoon injury list, so a player who is only
+    Out on the later report is still in the rotation being judged. ``mpg`` is
+    the projected minutes. ``usage`` is that player's share of the team.
+    """
+    if override is not None:
+        return override
+    return _rotation_from_priors(lake, target_date, baseline)
+
+
+def _rotation_from_priors(
+    lake: ParquetLake,
+    target_date: date,
+    baseline: pl.DataFrame | None,
+) -> pl.DataFrame:
+    games = scan_slate(lake, target_date).collect()
+    if games.is_empty() or "home_team_id" not in games.columns or "away_team_id" not in games.columns:
+        return pl.DataFrame()
+    from src.simulation.priors import build_player_priors
+
+    boxscores = scan_history(lake, "boxscores", target_date).collect()
+    frames: list[pl.DataFrame] = []
+    seen: set[tuple[int, int, str]] = set()
+    for row in games.iter_rows(named=True):
+        season = "" if row.get("season") is None else str(row["season"])
+        teams = (int(row["home_team_id"]), int(row["away_team_id"]))
+        key = (*teams, season)
+        if key in seen:
+            continue
+        seen.add(key)
+        built = build_player_priors(
+            boxscores,
+            season=season,
+            target_date=target_date,
+            team_ids=teams,
+            injuries=baseline,
+        )
+        if not built.is_empty():
+            frames.append(built)
+    if not frames:
+        return pl.DataFrame()
+    return pl.concat(frames, how="vertical").unique(subset=["player_id"], keep="first")
+
+
+def _rotation_player_ids(frame: pl.DataFrame) -> set[int]:
+    """Players at the minute floor, or inside the top usage ranks on their team."""
+    if frame.is_empty() or "player_id" not in frame.columns:
+        return set()
+    if "mpg" in frame.columns:
+        minutes = pl.col("mpg").cast(pl.Float64, strict=False)
+    elif "minutes" in frame.columns:
+        minutes = pl.col("minutes").cast(pl.Float64, strict=False)
+    else:
+        minutes = pl.lit(None, dtype=pl.Float64)
+    work = frame.with_columns(minutes.alias("_minutes"))
+    ids: set[int] = set()
+    for player_id, value in zip(
+        work.get_column("player_id").to_list(),
+        work.get_column("_minutes").to_list(),
+        strict=True,
+    ):
+        if player_id is None or value is None:
+            continue
+        if float(value) + 1e-9 >= ROTATION_MINUTES:
+            ids.add(int(player_id))
+    if "usage" in work.columns and "team_id" in work.columns:
+        ranked = work.with_columns(
+            pl.col("usage")
+            .cast(pl.Float64, strict=False)
+            .rank(method="min", descending=True)
+            .over("team_id")
+            .alias("_rank")
+        )
+        for player_id, rank in zip(
+            ranked.get_column("player_id").to_list(),
+            ranked.get_column("_rank").to_list(),
+            strict=True,
+        ):
+            if player_id is None or rank is None:
+                continue
+            if int(rank) <= ROTATION_USAGE_DEPTH:
+                ids.add(int(player_id))
+    return ids
+
+
+def _player_names(*frames: pl.DataFrame | None) -> dict[int, str]:
+    names: dict[int, str] = {}
+    for frame in frames:
+        if frame is None or frame.is_empty():
+            continue
+        if "player_id" not in frame.columns or "player_name" not in frame.columns:
+            continue
+        for player_id, name in zip(
+            frame.get_column("player_id").to_list(),
+            frame.get_column("player_name").to_list(),
+            strict=True,
+        ):
+            if player_id is None or name is None:
+                continue
+            text = str(name).strip()
+            if text and int(player_id) not in names:
+                names[int(player_id)] = text
+    return names
+
+
+def _scratch_notice(player_ids: tuple[int, ...], names: dict[int, str]) -> str:
+    labels = [names.get(player_id, f"Player {player_id}") for player_id in player_ids]
+    if len(labels) == 1:
+        return f"{labels[0]} OUT"
+    return f"{', '.join(labels)} OUT"
+
+
+def _unlocked_bets(slip: BetSlip, target_date: date, root: Path | None) -> list[BetRecommendation]:
+    """+EV tickets that are a new selection, or the same selection up at least ``EV_JUMP``.
+
+    Identity is ``(game_id, market, selection)``. Selection is the side, the
+    line, and the subject. A second book on a selection the ledger already
+    holds is not a new Discord bet unless its EV cleared the stored EV by
+    ``EV_JUMP``.
+    """
+    existing = Ledger(root).records(target_date)
+    unlocked: list[BetRecommendation] = []
+    for bet in slip.bets:
+        if bet.ev <= 0.0:
+            continue
+        stored = _stored_ev(bet, existing)
+        if stored is None or bet.ev + 1e-9 >= stored + EV_JUMP:
+            unlocked.append(bet)
+    return unlocked
+
+
+def _stored_ev(bet: BetRecommendation, rows: Sequence[BetRecord]) -> float | None:
+    """Highest ledger EV for this selection, or None when the slate has not stored it."""
+    matched = [row.ev for row in rows if _same_selection(bet, row)]
+    if not matched:
+        return None
+    return max(matched)
+
+
+def _same_selection(bet: BetRecommendation, row: BetRecord) -> bool:
+    """Same game, market, and selection. The book is a price, not the selection."""
+    if bet.game_id != row.game_id or bet.market != row.market or bet.side != row.side:
+        return False
+    if not _lines_match(bet.line, row.line):
+        return False
+    return _subject_key(bet.subject) == _subject_key(row.subject)
+
+
+def _affected_game_ids(
+    run: SlateRun,
+    player_ids: tuple[int, ...],
+    *frames: pl.DataFrame | None,
+) -> tuple[str, ...]:
+    """Matchups that include a scratched player's team or that player himself."""
+    teams = _teams_for(player_ids, *frames)
+    scratched = set(player_ids)
+    found: set[str] = set()
+    if run.slate is not None:
+        for game_id, matchup in run.slate.games.items():
+            if matchup.home_team_id in teams or matchup.away_team_id in teams:
+                found.add(_normalize_game_id(matchup.game_id or game_id))
+    if run.simulations is not None:
+        for game_id, game in run.simulations.games.items():
+            plays = any(
+                player.player_id in scratched or player.team_id in teams for player in game.players
+            )
+            if plays:
+                found.add(_normalize_game_id(game.game_id or game_id))
+    return tuple(sorted(found))
+
+
+def _teams_for(player_ids: tuple[int, ...], *frames: pl.DataFrame | None) -> set[int]:
+    wanted = set(player_ids)
+    teams: set[int] = set()
+    for frame in frames:
+        if frame is None or frame.is_empty():
+            continue
+        if "player_id" not in frame.columns or "team_id" not in frame.columns:
+            continue
+        for player_id, team_id in zip(
+            frame.get_column("player_id").to_list(),
+            frame.get_column("team_id").to_list(),
+            strict=True,
+        ):
+            if player_id is None or team_id is None:
+                continue
+            if int(player_id) in wanted:
+                teams.add(int(team_id))
+    return teams
+
+
+def _normalize_game_id(game_id: str) -> str:
+    text = str(game_id).strip()
+    if text.isdigit():
+        return text.zfill(10)
+    return text
+
+
+def _lines_match(left: float | None, right: float | None) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return abs(float(left) - float(right)) <= LINE_ATOL
+
+
+def _subject_key(subject: str | None) -> str | None:
+    if subject is None:
+        return None
+    cleaned = str(subject).strip().casefold()
+    return cleaned or None
 
 
 def _afternoon_baseline(target_date: date, root: Path | None) -> tuple[pl.DataFrame | None, bool]:

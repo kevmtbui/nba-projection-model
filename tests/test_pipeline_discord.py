@@ -17,6 +17,7 @@ from src.pipeline.cli import main
 from src.pipeline.discord import (
     picks_embeds,
     post_picks,
+    post_pretip_alert,
     post_report,
     post_slip,
     projection_embeds,
@@ -812,6 +813,85 @@ def test_chart_files_are_not_uploaded_with_the_slate(
     assert description.startswith("No +EV bets found.")
     assert "`Jayson Tatum` 22.4p / 6.1r / 4.8a / 2.0 3m (**33.3 PRA**)" in description
     assert " | Total " not in description
+
+
+def test_pretip_alert_posts_only_the_new_bet_and_the_scratched_game(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slate, simulations, pairs = _projected_slate(games=2)
+    scratched = f"{int(GAME_ID) + 1:010d}"
+    stale = _bet("Already Posted", 22.5, 0.01)
+    fresh = _bet("New Wing", 24.5, 0.01).model_copy(update={"game_id": scratched})
+    slip = BetSlip(
+        target_date=TIP,
+        bankroll=BANKROLL,
+        config=SizingConfig(bankroll=BANKROLL),
+        bets=[stale, fresh],
+        slate_stake_pct=stale.stake_pct + fresh.stake_pct,
+        slate_stake_amount=stale.stake_amount + fresh.stake_amount,
+        expected_profit=stale.expected_profit + fresh.expected_profit,
+        games=[
+            GameExposure(
+                game_id=GAME_ID,
+                stake_pct=stale.stake_pct,
+                n_bets=1,
+                exposure=Exposure.independent,
+            ),
+            GameExposure(
+                game_id=scratched,
+                stake_pct=fresh.stake_pct,
+                n_bets=1,
+                exposure=Exposure.independent,
+            ),
+        ],
+    )
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert post_pretip_alert(slip, [], [scratched], notice="Jalen Brunson OUT", url=WEBHOOK, client=client) is None
+        full = post_slip(slip, url=WEBHOOK, client=client, simulations=simulations, slate=slate, pairs=pairs)
+        assert full.status_code == 204
+        posted = post_pretip_alert(
+            slip,
+            [fresh],
+            [scratched],
+            notice="Jalen Brunson OUT",
+            url=WEBHOOK,
+            client=client,
+            simulations=simulations,
+            slate=slate,
+            pairs=pairs,
+            picks_url=PICKS,
+        )
+        assert posted is not None
+    assert [str(request.url) for request in seen] == [WEBHOOK, WEBHOOK, PICKS]
+    afternoon = json.loads(seen[0].content)["embeds"][0]
+    assert afternoon["title"] == "NBA Model Output — 2024-11-20"
+    assert "Already Posted" in afternoon["description"]
+    assert "Jayson Tatum" in afternoon["description"]
+    assert "Starter 1" in afternoon["description"]
+    alert = json.loads(seen[1].content)
+    picks = json.loads(seen[2].content)
+    title = f"Late Scratch Alert (Jalen Brunson OUT) — {TIP.isoformat()}"
+    assert alert["embeds"][0]["title"] == title
+    assert picks["embeds"][0]["title"] == title
+    description = alert["embeds"][0]["description"]
+    assert description.startswith("**Bets: 1 |")
+    assert "New Wing" in description
+    assert "Starter 1" in description
+    assert "Already Posted" not in description
+    assert "Jayson Tatum" not in description
+    card = json.dumps(picks)
+    assert "New Wing" in card
+    assert "Already Posted" not in card
+    assert "Jayson Tatum" not in card
+    assert "Picks: 1 |" in picks["embeds"][0]["description"]
 
 
 def _ten_player_block() -> str:

@@ -89,6 +89,35 @@ class ParquetLake:
     def glob(self, entity: str) -> Iterable[Path]:
         yield from sorted((self.root / entity).rglob("*.parquet"))
 
+    def scan(self, entity: str) -> pl.LazyFrame:
+        """Scan every date partition, including ones written before a column existed.
+
+        ``missing_columns="insert"`` fills a column such as ``is_cup_game`` with
+        null on older files. ``extra_columns="ignore"`` drops a column that only
+        some later partitions carry. Known lake entities also use the canonical
+        file schema, so a Null arena still unions with a String arena.
+        """
+        from src.features.config import LAKE_ENTITIES
+        from src.features.io import scan_entity
+
+        if entity in LAKE_ENTITIES:
+            return scan_entity(self, entity)
+        paths = [str(path) for path in self.glob(entity)]
+        if not paths:
+            return pl.LazyFrame()
+        return pl.scan_parquet(
+            paths,
+            hive_partitioning=True,
+            missing_columns="insert",
+            extra_columns="ignore",
+            cache=False,
+            glob=False,
+        )
+
+    def read(self, entity: str) -> pl.DataFrame:
+        """Collect :meth:`scan`."""
+        return self.scan(entity).collect()
+
 
 def _remove_shared_partition_file(partition: Path, entity: str) -> None:
     """Drop the old one-file-per-date object so it is not scanned beside game files."""
