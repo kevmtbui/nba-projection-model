@@ -67,6 +67,7 @@ GAME_FEATURE_COLUMNS = (
     "elevation_delta_home",
     "elevation_delta_away",
     "is_altitude",
+    "is_cup_game",
     "crew_foul_rate",
     "crew_ftr_delta",
     "crew_pace_delta",
@@ -150,6 +151,7 @@ class ContextBlock(BaseModel):
     elevation_delta_home: float | None = None
     elevation_delta_away: float | None = None
     is_altitude: bool | None = None
+    is_cup_game: bool | None = None
     crew_foul_rate: float | None = None
     crew_ftr_delta: float | None = None
     crew_pace_delta: float | None = None
@@ -169,6 +171,7 @@ class MatchupVector(BaseModel):
     home: TeamSide = Field(default_factory=TeamSide)
     away: TeamSide = Field(default_factory=TeamSide)
     context: ContextBlock = Field(default_factory=ContextBlock)
+    game_type: str = "regular"
     vector: list[float] = Field(default_factory=list)
 
     @field_validator("game_id")
@@ -183,8 +186,23 @@ class MatchupVector(BaseModel):
             raise ValueError("team_id must be positive")
         return value
 
+    @field_validator("game_type")
+    @classmethod
+    def normalize_game_type(cls, value: str) -> str:
+        label = value.strip().casefold()
+        if label in {"cup", "nba cup", "emirates nba cup"}:
+            return "cup"
+        return "regular"
+
     @model_validator(mode="after")
     def align_vector(self) -> MatchupVector:
+        cup = self.context.is_cup_game
+        if cup is True:
+            self.game_type = "cup"
+        elif cup is False:
+            self.game_type = "regular"
+        elif self.game_type == "cup":
+            self.context = self.context.model_copy(update={"is_cup_game": True})
         self.vector = feature_vector(self)
         return self
 
@@ -203,6 +221,24 @@ class MatchupSlate(BaseModel):
         if self.feature_cutoff != self.target_date:
             raise ValueError("feature_cutoff must equal target_date")
         return self
+
+
+def apply_cup_override(slate: MatchupSlate, cup: bool | None) -> MatchupSlate:
+    """Force every game on or off the NBA Cup adjustment.
+
+    ``None`` leaves the schedule flag alone. ``True`` and ``False`` rewrite
+    ``is_cup_game`` and ``game_type`` and rebuild the feature vector.
+    """
+    if cup is None or not slate.games:
+        return slate
+    games: dict[str, MatchupVector] = {}
+    for game_id, matchup in slate.games.items():
+        context = matchup.context.model_copy(update={"is_cup_game": cup})
+        dumped = matchup.model_dump()
+        dumped["context"] = context.model_dump()
+        dumped["game_type"] = "cup" if cup else "regular"
+        games[game_id] = MatchupVector.model_validate(dumped)
+    return slate.model_copy(update={"games": games})
 
 
 def feature_vector(matchup: MatchupVector) -> list[float]:

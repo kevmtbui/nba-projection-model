@@ -4,6 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from src.features.config import (
+    HCA_BASELINE_PER_100 as HCA_PRIOR_PER_100,
+    HCA_MAX_PER_100,
+    HCA_MIN_PER_100,
+)
+
 # (n * observed + k * prior) / (n + k). n = 0 returns the prior.
 SHRINKAGE_STRENGTH = 15
 
@@ -127,10 +133,20 @@ SECONDARY_POINT_SHARE_CAP = 0.26
 ROTATION_FLOOR_RANK_START = 5
 ROTATION_FLOOR_RANK_END = 9
 ROTATION_MINUTE_FLOOR = 0.20
-# Standard home court, points per 100 (~+2.5 to +3.0 points, ~+0.025 PPP).
-HCA_PRIOR_PER_100 = 2.75
-HCA_MIN_PER_100 = 2.5
-HCA_MAX_PER_100 = 3.0
+# Home court is +2.0 points per 100, clamped to [1.5, 2.5]. The names are
+# imported above so existing callers can keep reading them from this module.
+assert HCA_MIN_PER_100 <= HCA_PRIOR_PER_100 <= HCA_MAX_PER_100
+# NBA Cup / knockout games play like a half-court series: each offense loses
+# 3.8 points per 100 (~7.6 total points at a 100-possession pace) and the
+# possession mean tightens by 1.2.
+CUP_ORTG_DROP = 3.8
+CUP_PACE_DROP = 1.2
+# End-of-Q3 blowout. |margin| >= 18 trims starter minutes by
+# clip(|margin| - 15, 6, 9) and hands those minutes to the bench.
+Q3_BLOWOUT_MARGIN = 18.0
+Q3_BLOWOUT_BASE = 15.0
+Q3_BLOWOUT_TRIM_MIN = 6.0
+Q3_BLOWOUT_TRIM_MAX = 9.0
 
 FTR_MULTIPLIER_MIN = 0.75
 FTR_MULTIPLIER_MAX = 1.35

@@ -31,6 +31,7 @@ GAMES_SCHEMA: dict[str, pl.DataType] = {
     "away_score": pl.Int64,
     "status": pl.String,
     "arena": pl.String,
+    "is_cup_game": pl.Boolean,
     "ingested_at": pl.Datetime(time_unit="us"),
 }
 POSSESSIONS_SCHEMA: dict[str, pl.DataType] = {

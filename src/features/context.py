@@ -7,9 +7,17 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
-from src.features.config import ALTITUDE_FT, HCA_PRIOR_STRENGTH, REST_DAYS_CAP
+from src.features.config import (
+    ALTITUDE_FT,
+    HCA_BASELINE_PER_100,
+    HCA_MAX_PER_100,
+    HCA_MIN_PER_100,
+    HCA_PRIOR_STRENGTH,
+    REST_DAYS_CAP,
+)
 from src.features.io import competitive_mask
 from src.features.reference import Arena, haversine_miles, home_arena, lookup_arena
+from src.features.schedule import is_nba_cup_game
 
 _SCHEMA: dict[str, pl.DataType] = {
     "game_id": pl.String,
@@ -27,6 +35,7 @@ _SCHEMA: dict[str, pl.DataType] = {
     "elevation_delta_home": pl.Float64,
     "elevation_delta_away": pl.Float64,
     "is_altitude": pl.Boolean,
+    "is_cup_game": pl.Boolean,
 }
 
 
@@ -119,6 +128,13 @@ def _context_row(
         "elevation_delta_home": _elevation_delta(home_from, tonight),
         "elevation_delta_away": _elevation_delta(away_from, tonight),
         "is_altitude": None if tonight is None else tonight.elevation_ft >= ALTITUDE_FT,
+        "is_cup_game": is_nba_cup_game(
+            target_date,
+            side.get("game_label"),
+            side.get("game_sub_label"),
+            side.get("series_text"),
+            stored=side.get("is_cup_game"),
+        ),
     }
 
 
@@ -171,28 +187,40 @@ def _elevation_delta(origin: Arena | None, dest: Arena | None) -> float | None:
     return dest.elevation_ft - origin.elevation_ft
 
 
+def clamp_hca(value: float) -> float:
+    """Hold a home-court edge on the ``[+1.5, +2.5]`` band."""
+    return min(max(float(value), HCA_MIN_PER_100), HCA_MAX_PER_100)
+
+
 def _shrunk_hca(
     history: pl.DataFrame,
     possessions: pl.DataFrame | pl.LazyFrame,
     target_date: date,
 ) -> tuple[float | None, dict[int, float]]:
-    """(n * team home edge + k * league) / (n + k). n = 0 returns the league."""
+    """Shrink each team's home edge toward ``+2.0``, then clamp to ``[+1.5, +2.5]``.
+
+    ``(n * team edge + k * 2.0) / (n + k)``. A team with no home games gets the
+    baseline. An empty possession history returns ``None`` so the simulation
+    can fill the same baseline later.
+    """
     edges = _game_edges(history, possessions, target_date)
     if edges.is_empty():
         return None, {}
-    league = float(edges.select(pl.col("edge").mean()).item())
     per_team = edges.group_by("home_team_id").agg(
         pl.col("edge").mean().alias("edge"),
         pl.len().alias("n"),
     )
     shrunk = {
-        int(row["home_team_id"]): (
-            float(row["n"]) * float(row["edge"]) + HCA_PRIOR_STRENGTH * league
+        int(row["home_team_id"]): clamp_hca(
+            (
+                float(row["n"]) * float(row["edge"])
+                + HCA_PRIOR_STRENGTH * HCA_BASELINE_PER_100
+            )
+            / (float(row["n"]) + HCA_PRIOR_STRENGTH)
         )
-        / (float(row["n"]) + HCA_PRIOR_STRENGTH)
         for row in per_team.iter_rows(named=True)
     }
-    return league, shrunk
+    return HCA_BASELINE_PER_100, shrunk
 
 
 def _game_edges(
@@ -326,4 +354,20 @@ def _slate(matchups: pl.DataFrame | pl.LazyFrame) -> pl.DataFrame:
         slate = slate.with_columns(pl.col("arena").cast(pl.String))
     else:
         slate = slate.with_columns(pl.lit(None, dtype=pl.String).alias("arena"))
-    return slate.select("game_id", "home_team_id", "away_team_id", "arena").collect()
+    aliases = {
+        "gameLabel": "game_label",
+        "GAME_LABEL": "game_label",
+        "gameSubLabel": "game_sub_label",
+        "GAME_SUB_LABEL": "game_sub_label",
+        "seriesText": "series_text",
+        "SERIES_TEXT": "series_text",
+    }
+    for source, target in aliases.items():
+        if source in slate.collect_schema().names() and target not in slate.collect_schema().names():
+            slate = slate.rename({source: target})
+    names = slate.collect_schema().names()
+    keep = ["game_id", "home_team_id", "away_team_id", "arena"]
+    for column in ("is_cup_game", "game_label", "game_sub_label", "series_text"):
+        if column in names:
+            keep.append(column)
+    return slate.select(keep).collect()

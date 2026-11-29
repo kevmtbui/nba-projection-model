@@ -35,6 +35,8 @@ from src.simulation.config import (
     PPP_MAX,
     PPP_MIN,
     RATING_PRIOR_GAMES,
+    CUP_ORTG_DROP,
+    CUP_PACE_DROP,
     HCA_MAX_PER_100,
     HCA_MIN_PER_100,
     HCA_PRIOR_PER_100,
@@ -127,13 +129,21 @@ def prepare_game(
     away = _side_rates(matchup.away, matchup.home, prior)
     home_ortg = 100.0 * home.ppp + 0.5 * edge + home_own + away_conceded
     away_ortg = 100.0 * away.ppp - 0.5 * edge + away_own + home_conceded
+    pace_mu = _pace_mu(matchup, prior)
+    if matchup.context.is_cup_game:
+        # Tournament intensity: both offenses drop 3.8 points per 100 and the
+        # game loses 1.2 possessions. At a 100-possession pace the efficiency
+        # piece is about 7.6 total points; the pace piece adds the rest.
+        home_ortg -= CUP_ORTG_DROP
+        away_ortg -= CUP_ORTG_DROP
+        pace_mu = float(min(max(pace_mu - CUP_PACE_DROP, PACE_MIN), PACE_MAX))
     names, array = _player_array(rotation, matchup.home_team_id, matchup.away_team_id)
     prepared = GameParameters(
         game_id=matchup.game_id,
         season=matchup.season,
         home_team_id=matchup.home_team_id,
         away_team_id=matchup.away_team_id,
-        pace_mu=_pace_mu(matchup, prior),
+        pace_mu=pace_mu,
         pace_sigma=_pace_sigma(matchup, prior),
         edge_per_100=edge,
         crew_foul_rate=_crew_foul_rate(matchup.context, prior),
@@ -196,11 +206,12 @@ def structural_ppp(
 
 
 def ensure_home_court(matchup: MatchupVector) -> MatchupVector:
-    """Keep home court inside the standard NBA band.
+    """Keep home court on a ``+2.0`` baseline, inside ``[+1.5, +2.5]``.
 
-    A missing sample becomes ``+2.75`` points per 100. A computed edge below
-    ``+2.5`` or above ``+3.0`` is pulled back onto that band so a thin or
-    broken possession history cannot erase home court or double it.
+    A missing sample becomes ``+2.0`` points per 100. A computed edge outside
+    ``[+1.5, +2.5]`` is pulled onto that band so a thin possession history
+    cannot print a 4–6 point home edge. Rest, travel, and crew adjustments
+    are applied later and are not part of this clamp.
     """
     raw = _finite(matchup.context.hca_pts_per_100)
     if raw is None:

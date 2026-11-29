@@ -26,6 +26,7 @@ from src.features.prep import team_game_spine
 from src.features.schema import MatchupVector, TeamSide
 from src.simulation.config import (
     FORM_PRIOR_GAMES,
+    HCA_PRIOR_PER_100 as HOME_COURT_PTS_PER_100,
     LEAGUE_EFG,
     PTS_PER_MIN_PRIOR,
     PTS_PER_MIN_PRIOR_MINUTES,
@@ -789,12 +790,23 @@ def _blend_with_history(
     return pl.DataFrame(blended, schema=_PLAYER_SCHEMA), carried
 
 
+def home_court_points() -> float:
+    """Baseline home-court edge, points per 100 possessions.
+
+    ``ensure_home_court`` clamps a sampled edge onto
+    ``[HOME_COURT_PTS_PER_100 - 0.5, HOME_COURT_PTS_PER_100 + 0.5]`` before
+    this blend runs. Rest and travel are not part of the baseline.
+    """
+    return float(HOME_COURT_PTS_PER_100)
+
+
 def blend_team_form(matchup: MatchupVector, boxscores: pl.DataFrame) -> MatchupVector:
     """Scale each side's eFG toward a current-season / multi-season blend.
 
     Opening night, and a slate season with no made field goals yet, keeps the
     matchup the feature pass already built. Hats move with raw eFG so the
-    opponent adjustment stays in the level.
+    opponent adjustment stays in the level. Home court is already on the
+    ``+2.0`` band when the engine called ``ensure_home_court`` first.
     """
     if boxscores.is_empty() or "fga" not in boxscores.columns or "fgm" not in boxscores.columns:
         return matchup

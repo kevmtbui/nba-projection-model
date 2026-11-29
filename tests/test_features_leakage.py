@@ -131,7 +131,7 @@ def test_opening_night_null_pace_validates() -> None:
     assert matchup.game_id == "0022400001"
     assert matchup.pace.expected_pace is None
     assert matchup.pace.pace_delta is None
-    assert len(matchup.vector) == len(FEATURE_COLUMNS) == 90
+    assert len(matchup.vector) == len(FEATURE_COLUMNS) == 91
     assert math.isnan(matchup.vector[FEATURE_COLUMNS.index("expected_pace")])
     assert math.isnan(matchup.vector[FEATURE_COLUMNS.index("pace_delta")])
     assert matchup.vector[FEATURE_COLUMNS.index("home_usage_lost")] == 0.0

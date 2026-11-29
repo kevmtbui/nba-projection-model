@@ -20,9 +20,7 @@ from scipy.stats import multivariate_normal
 from src.features.config import OLIVER_FTA_WEIGHT, REGULATION_SECONDS
 from src.simulation.config import (
     ASSIST_PER_FGM,
-    BLOWOUT_MARGIN,
     BLOWOUT_STARTER_FLOOR,
-    BLOWOUT_STARTER_MINUTES_LOST,
     FG_PCT_MAX,
     FG_PCT_MIN,
     LEAGUE_EFG,
@@ -31,6 +29,10 @@ from src.simulation.config import (
     OT_SECONDS,
     POINT_SHARE_CAP,
     POINT_SHARE_EXPONENT,
+    Q3_BLOWOUT_BASE,
+    Q3_BLOWOUT_MARGIN,
+    Q3_BLOWOUT_TRIM_MAX,
+    Q3_BLOWOUT_TRIM_MIN,
     ROTATION_FLOOR_RANK_END,
     ROTATION_FLOOR_RANK_START,
     ROTATION_MINUTE_FLOOR,
@@ -81,11 +83,18 @@ def simulate_players(
     params: GameParameters,
     scoring: ScoringDraws,
     rng: np.random.Generator,
+    *,
+    q3_margin: np.ndarray | None = None,
+    final_margin: np.ndarray | None = None,
 ) -> PlayerDraws:
     """Allocate one scoring batch onto the roster.
 
     The generator draws the copula, the team factor, and the Poisson fouls,
     in that order. An empty roster returns ``(n_sims, 0)`` count arrays.
+    ``q3_margin`` is the signed end-of-Q3 margin (home minus away). A path
+    with ``|q3_margin| >= 18`` trims the leading starters and gives those
+    minutes to the bench before points, rebounds, assists, threes, and PRA
+    are weighted. ``final_margin`` is used only when Q3 is not yet a blowout.
     """
     n_sims = int(scoring.home_pts.shape[0])
     roster = params.players
@@ -95,7 +104,13 @@ def simulate_players(
     if n_players == 0:
         return _empty_draws(n_sims)
     latents = _copula(rng, n_sims, n_players, roster["team_id"], params.home_team_id)
-    minutes = _minutes(roster, latents, scoring, params)
+    if q3_margin is None or final_margin is None:
+        derived_q3, derived_final = quarter_margins(scoring)
+        if q3_margin is None:
+            q3_margin = derived_q3
+        if final_margin is None:
+            final_margin = derived_final
+    minutes = _minutes(roster, latents, params, q3_margin, final_margin)
     fouls = rng.poisson(_foul_rate(roster, minutes, params))
     minutes = minutes * foul_minute_scale(fouls)
     minutes = minutes + _OT_MINUTES * scoring.ot_periods[:, None] * (minutes / _REGULATION_MINUTES)
@@ -173,24 +188,85 @@ def _copula(
     return shared * factor[:, :, None] + residual * idio
 
 
+def quarter_margins(scoring: ScoringDraws) -> tuple[np.ndarray, np.ndarray]:
+    """Signed end-of-Q3 margin and final margin, home minus away."""
+    q3_margin = (scoring.home_quarter_pts[:, :3] - scoring.away_quarter_pts[:, :3]).sum(axis=1)
+    final_margin = scoring.home_pts - scoring.away_pts
+    return q3_margin.astype(np.float64, copy=False), final_margin.astype(np.float64, copy=False)
+
+
+def blowout_trim_minutes(abs_margin: np.ndarray | float) -> np.ndarray | float:
+    """Minutes cut from a starter once ``|margin| >= 18``.
+
+    The cut is ``clip(|margin| - 15, 6, 9)``. An 18-point lead trims 6
+    minutes. A 24-point lead trims 9, and anything larger stays at 9.
+    """
+    excess = np.asarray(abs_margin, dtype=np.float64) - Q3_BLOWOUT_BASE
+    trimmed = np.clip(excess, Q3_BLOWOUT_TRIM_MIN, Q3_BLOWOUT_TRIM_MAX)
+    if np.isscalar(abs_margin):
+        return float(trimmed)
+    return trimmed
+
+
 def _minutes(
     roster: np.ndarray,
     latents: np.ndarray,
-    scoring: ScoringDraws,
     params: GameParameters,
+    q3_margin: np.ndarray,
+    final_margin: np.ndarray,
 ) -> np.ndarray:
     shock = latents[:, :, _MINUTES]
     multiplier = np.exp(_MINUTES_LOG_SIGMA * shock - 0.5 * _MINUTES_LOG_SIGMA**2)
     intended = np.clip(roster["mpg"] * multiplier, 0.0, _REGULATION_MINUTES)
-    margin = scoring.home_quarter_pts[:, :3].sum(axis=1) - scoring.away_quarter_pts[:, :3].sum(axis=1)
+    return _apply_blowout_minutes(intended, roster, params, q3_margin, final_margin)
+
+
+def _apply_blowout_minutes(
+    intended: np.ndarray,
+    roster: np.ndarray,
+    params: GameParameters,
+    q3_margin: np.ndarray,
+    final_margin: np.ndarray,
+) -> np.ndarray:
+    """Trim leading starters in a Q3 blowout and give those minutes to the bench.
+
+    The end-of-Q3 margin is the cut that matters: a game that is already up
+    20 entering the fourth has its starters sat even when garbage time pulls
+    the final margin back. A game that is only a blowout at the horn uses
+    the final margin the same way.
+    """
+    q3_margin = np.asarray(q3_margin, dtype=np.float64)
+    final_margin = np.asarray(final_margin, dtype=np.float64)
+    use_q3 = np.abs(q3_margin) >= Q3_BLOWOUT_MARGIN
+    margin = np.where(use_q3, q3_margin, final_margin)
+    abs_margin = np.abs(margin)
+    active = abs_margin >= Q3_BLOWOUT_MARGIN
+    trim = np.where(active, blowout_trim_minutes(abs_margin), 0.0)
+
     home = roster["team_id"] == params.home_team_id
-    starter = roster["is_starter"].astype(bool)
-    leading = ((margin > BLOWOUT_MARGIN)[:, None] & home & starter) | (
-        (margin < -BLOWOUT_MARGIN)[:, None] & ~home & starter
+    starter = np.asarray(roster["is_starter"], dtype=bool)
+    leading = ((margin >= Q3_BLOWOUT_MARGIN)[:, None] & home) | (
+        (margin <= -Q3_BLOWOUT_MARGIN)[:, None] & ~home
     )
-    reduced = intended - BLOWOUT_STARTER_MINUTES_LOST
-    floored = np.maximum(reduced, np.minimum(intended, BLOWOUT_STARTER_FLOOR))
-    return np.where(leading, floored, intended)
+    room = np.maximum(intended - BLOWOUT_STARTER_FLOOR, 0.0)
+    cut = np.where(leading & starter, np.minimum(trim[:, None], room), 0.0)
+
+    minutes = intended.copy()
+    for on_side in (home, ~home):
+        bench = on_side & ~starter
+        if not np.any(bench):
+            continue
+        side_cut = np.where(on_side, cut, 0.0)
+        freed = side_cut.sum(axis=1)
+        minutes = minutes - side_cut
+        weight = np.where(bench, np.maximum(intended, 0.0), 0.0)
+        total = weight.sum(axis=1, keepdims=True)
+        count = int(np.count_nonzero(bench))
+        equal = np.where(bench, 1.0 / count, 0.0)
+        share = np.divide(weight, np.maximum(total, 1e-12))
+        share = np.where(total > 0.0, share, equal)
+        minutes = minutes + share * freed[:, None]
+    return np.maximum(minutes, 0.0)
 
 
 def _foul_rate(roster: np.ndarray, minutes: np.ndarray, params: GameParameters) -> np.ndarray:

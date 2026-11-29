@@ -8,8 +8,9 @@ path was passed in.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -19,8 +20,17 @@ from src.features import build_matchup_vectors
 from src.features.io import scan_history, scan_slate
 from src.features.rosters import load_rosters
 from src.features.schedule import _eastern_date, fetch_live_games, team_id_for_name
-from src.features.schema import MatchupSlate
-from src.ingestion.injuries import ingest_injuries
+from src.features.schema import MatchupSlate, apply_cup_override
+from src.ingestion.injuries import (
+    afternoon_snapshot_path,
+    ingest_injuries,
+    injury_path,
+    new_out_player_ids,
+    out_player_ids,
+    pretip_handled_path,
+    write_injuries,
+)
+from src.pipeline.ledger import record_slip
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
 from src.markets.schema import EdgeBook, MarketPair, OddsSnapshot
 from src.simulation import simulate_slate
@@ -66,6 +76,7 @@ def run_slate(
     config: SizingConfig | None = None,
     injuries: _InjurySource = None,
     no_injuries: bool = False,
+    cup: bool | None = None,
 ) -> SlateRun:
     """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build.
 
@@ -88,6 +99,7 @@ def run_slate(
         injuries=injury_source,
         offline=offline,
     )
+    matchup = apply_cup_override(matchup, cup)
     simulations = simulate_slate(
         matchup,
         lake=store,
@@ -201,7 +213,139 @@ def _injury_source(
         if not path.exists():
             raise FileNotFoundError(f"injury file not found: {path}")
         return path
-    return ingest_injuries(target_date, lake=lake)
+    written = ingest_injuries(target_date, lake=lake)
+    _preserve_afternoon_snapshot(written)
+    return written
+
+
+@dataclass(frozen=True)
+class PretipCheck:
+    """Result of a late-scratch check against the afternoon injury snapshot.
+
+    ``reran`` is true only when at least one player is newly ``Out``. The
+    ledger write goes through ``record_slip``, which skips tickets already
+    stored for the same slate. ``run`` is the priced slate when a rerun happened.
+    """
+
+    target_date: date
+    new_outs: tuple[int, ...]
+    reran: bool
+    recorded: int
+    run: SlateRun | None = None
+
+
+def pretip_check(
+    target_date: date,
+    bankroll: float,
+    *,
+    lake: ParquetLake | None = None,
+    offline: bool = False,
+    snapshot_path: Path | None = None,
+    n_sims: int = N_SIMS,
+    seed: int = 0,
+    injuries_root: Path | None = None,
+    current: pl.DataFrame | None = None,
+    record: bool = False,
+    ledger: Path | None = None,
+    cup: bool | None = None,
+    slate: MatchupSlate | None = None,
+    runner: Callable[..., SlateRun] = run_slate,
+    persist: Callable[..., list] = record_slip,
+) -> PretipCheck:
+    """Re-fetch injuries and rerun only when a new player is ruled Out.
+
+    The baseline is the afternoon snapshot written by the 3:30 PM run. A
+    player who was already Out does not trigger a rerun, and a player id
+    already handled by an earlier pre-tip check is skipped so the 6:35 PM
+    pass does not post the same scratch twice. Any new Out, including a
+    top-minute starter, refreshes the simulation, the prices, and the ledger.
+    """
+    store = lake or ParquetLake()
+    baseline, have_baseline = _afternoon_baseline(target_date, injuries_root)
+    if current is None:
+        written = ingest_injuries(target_date, lake=store, root=injuries_root)
+        current_frame = pl.read_parquet(written)
+    else:
+        written = write_injuries(current, target_date, injuries_root)
+        current_frame = pl.read_parquet(written)
+    fresh = new_out_player_ids(baseline, current_frame)
+    already = _handled_outs(target_date, injuries_root)
+    pending = tuple(player_id for player_id in fresh if player_id not in already)
+    if not have_baseline or not pending:
+        return PretipCheck(
+            target_date=target_date,
+            new_outs=pending,
+            reran=False,
+            recorded=0,
+        )
+    priced = runner(
+        target_date,
+        bankroll,
+        lake=store,
+        offline=offline,
+        snapshot_path=snapshot_path,
+        slate=slate,
+        n_sims=n_sims,
+        seed=seed,
+        injuries=written,
+        cup=cup,
+    )
+    inserted: list = []
+    if record:
+        inserted = persist(
+            priced.slip,
+            priced.edge_book,
+            placed_at=datetime.now(timezone.utc),
+            root=ledger,
+        )
+    _mark_handled(target_date, injuries_root, pending)
+    return PretipCheck(
+        target_date=target_date,
+        new_outs=pending,
+        reran=True,
+        recorded=len(inserted),
+        run=priced,
+    )
+
+
+def _afternoon_baseline(target_date: date, root: Path | None) -> tuple[pl.DataFrame | None, bool]:
+    """Afternoon snapshot, else the injury file already on disk before this fetch."""
+    afternoon = afternoon_snapshot_path(target_date, root)
+    if afternoon.exists():
+        return pl.read_parquet(afternoon), True
+    latest = injury_path(target_date, root)
+    if latest.exists():
+        return pl.read_parquet(latest), True
+    return None, False
+
+
+def _handled_outs(target_date: date, root: Path | None) -> set[int]:
+    path = pretip_handled_path(target_date, root)
+    if not path.exists():
+        return set()
+    return out_player_ids(pl.read_parquet(path)) | _player_ids(pl.read_parquet(path))
+
+
+def _player_ids(frame: pl.DataFrame) -> set[int]:
+    if frame.is_empty() or "player_id" not in frame.columns:
+        return set()
+    return {int(player_id) for player_id in frame.get_column("player_id").to_list() if player_id is not None}
+
+
+def _mark_handled(target_date: date, root: Path | None, player_ids: tuple[int, ...]) -> None:
+    path = pretip_handled_path(target_date, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    known = _player_ids(pl.read_parquet(path)) if path.exists() else set()
+    rows = [{"player_id": player_id, "status": "out"} for player_id in sorted(known | set(player_ids))]
+    pl.DataFrame(rows, schema={"player_id": pl.Int64, "status": pl.String}).write_parquet(path)
+
+
+def _preserve_afternoon_snapshot(path: Path) -> None:
+    """Copy the first injury write of the day. Later pre-tip fetches do not replace it."""
+    dest = path.with_name("afternoon.parquet")
+    if dest.exists() or not path.exists():
+        return
+    dest.write_bytes(path.read_bytes())
 
 
 def _event_game_ids(snapshot: OddsSnapshot, slate: MatchupSlate) -> dict[str, str]:

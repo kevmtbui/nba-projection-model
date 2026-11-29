@@ -51,7 +51,7 @@ def test_slate_vectors_are_invariant_and_cover_empty_dates(tmp_path: Path) -> No
     )
     assert len(opening.games) == 1
     opener = opening.games["0022400100"]
-    assert len(opener.vector) == len(FEATURE_COLUMNS) == 90
+    assert len(opener.vector) == len(FEATURE_COLUMNS) == 91
     assert opener.pace.expected_pace is None
     assert math.isnan(opener.vector[FEATURE_COLUMNS.index("expected_pace")])
     assert opener.home.usage_lost == 0.0
@@ -66,7 +66,7 @@ def test_slate_vectors_are_invariant_and_cover_empty_dates(tmp_path: Path) -> No
     assert set(built.games) == {"0022400003", "0022400004"}
     lakers = built.games["0022400003"]
     nuggets = built.games["0022400004"]
-    assert len(lakers.vector) == 90
+    assert len(lakers.vector) == 91
     assert lakers.pace.expected_pace == pytest.approx(72.0)
     assert nuggets.pace.expected_pace == pytest.approx(72.0)
     assert lakers.home.usage_lost == pytest.approx(1.0)

@@ -98,9 +98,11 @@ def _slate_frame(lake: ParquetLake, target_date: date) -> pl.DataFrame:
         columns.append(pl.col("arena").cast(pl.String))
     else:
         columns.append(pl.lit(None, dtype=pl.String).alias("arena"))
-    return slate.with_columns(columns).select(
-        "game_id", "season", "home_team_id", "away_team_id", "arena"
-    )
+    frame = slate.with_columns(columns)
+    keep = ["game_id", "season", "home_team_id", "away_team_id", "arena"]
+    if "is_cup_game" in frame.columns:
+        keep.append("is_cup_game")
+    return frame.select(keep)
 
 
 def _team_features(

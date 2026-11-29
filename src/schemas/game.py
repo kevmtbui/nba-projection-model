@@ -28,6 +28,7 @@ class GameMeta(BaseModel):
     away_score: int | None = None
     status: str | None = None
     arena: str | None = None
+    is_cup_game: bool | None = None
     ingested_at: datetime | None = None
 
     @field_validator("game_id")

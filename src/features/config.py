@@ -25,6 +25,12 @@ RIM_WINDOW = PACE_WINDOW_LONG
 RIM_SHOT_TYPES = ("dunk", "layup")
 ALTITUDE_FT = 4000.0
 HCA_PRIOR_STRENGTH = 20
+# Baseline home court, points per 100. A thin or broken possession sample is
+# pulled toward this number and then clamped, so rest and travel can still
+# move the margin without a 4–6 point home floor.
+HCA_BASELINE_PER_100 = 2.0
+HCA_MIN_PER_100 = 1.5
+HCA_MAX_PER_100 = 2.5
 REST_DAYS_CAP = 7
 
 USAGE_REDIST_GAMMA = 1.3
@@ -47,6 +53,7 @@ SLATE_IDENTITY_COLUMNS = (
     "home_team_tricode",
     "away_team_tricode",
     "arena",
+    "is_cup_game",
 )
 
 LAKE_ENTITIES = ("games", "possessions", "boxscores", "tracking")

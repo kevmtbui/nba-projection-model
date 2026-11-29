@@ -131,6 +131,39 @@ def injury_path(target_date: date, root: Path | None = None) -> Path:
     return base / f"date={target_date.isoformat()}" / "injuries.parquet"
 
 
+def afternoon_snapshot_path(target_date: date, root: Path | None = None) -> Path:
+    """Injury parquet frozen by the afternoon run. Pre-tip checks diff against it."""
+    return injury_path(target_date, root).with_name("afternoon.parquet")
+
+
+def pretip_handled_path(target_date: date, root: Path | None = None) -> Path:
+    """Player ids already rerun today, so a later check does not post them again."""
+    return injury_path(target_date, root).with_name("pretip_handled.parquet")
+
+
+def out_player_ids(frame: pl.DataFrame | None) -> set[int]:
+    """Player ids whose status is ``out``. Any other status, including a missing file, is empty."""
+    if frame is None or frame.is_empty() or "player_id" not in frame.columns:
+        return set()
+    status = "status" if "status" in frame.columns else None
+    if status is None:
+        return set()
+    outs = frame.filter(
+        pl.col("status").cast(pl.String).str.strip_chars().str.to_lowercase() == "out"
+    )
+    return {int(player_id) for player_id in outs.get_column("player_id").to_list() if player_id is not None}
+
+
+def new_out_player_ids(baseline: pl.DataFrame | None, current: pl.DataFrame | None) -> list[int]:
+    """Outs in ``current`` that were not Out on the afternoon snapshot.
+
+    The list is sorted so a rerun log is stable. A player who was already Out
+    stays off the list.
+    """
+    fresh = out_player_ids(current) - out_player_ids(baseline)
+    return sorted(fresh)
+
+
 def parse_report_name(raw: str) -> str | None:
     """``'Last, First'`` and ``'Last Suffix, First'`` become ``'First Last Suffix'``."""
     text = " ".join(str(raw).split())

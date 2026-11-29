@@ -8,9 +8,10 @@ from datetime import date
 import numpy as np
 import pytest
 
-from src.features.schema import MatchupSlate, MatchupVector
+from src.features.schema import ContextBlock, MatchupSlate, MatchupVector, PaceBlock
 from src.simulation import prepare_game, run_game, simulate_matchup, simulate_slate, summarize
 from src.simulation.config import LEAGUE_ORTG, PACE_MAX, PACE_MIN, PPP_MAX, PPP_MIN, QUANTILE_GRID
+from src.simulation.parameters import ensure_home_court
 from src.simulation.engine import GameDraws
 from src.simulation.players import PlayerDraws
 from src.simulation.scoring import ScoringDraws
@@ -109,6 +110,26 @@ def test_run_game_and_summarize_meet_the_phase_contract() -> None:
     assert sim.n_sims == 10_000
     assert sim.seed == 0
     assert sim.game_id == "0022400001"
+
+
+def test_home_court_baseline_and_cup_total() -> None:
+    filled = ensure_home_court(_matchup())
+    params = prepare_game(filled)
+    assert params.edge_per_100 == pytest.approx(2.0)
+    assert params.home.ortg - params.away.ortg == pytest.approx(2.0)
+
+    base = prepare_game(_matchup(pace=PaceBlock(expected_pace=100.0)))
+    cup = prepare_game(
+        _matchup(
+            pace=PaceBlock(expected_pace=100.0),
+            context=ContextBlock(is_cup_game=True),
+        )
+    )
+    base_total = base.pace_mu * (base.home.ortg + base.away.ortg) / 100.0
+    cup_total = cup.pace_mu * (cup.home.ortg + cup.away.ortg) / 100.0
+    assert cup.home.ortg == pytest.approx(base.home.ortg - 3.8)
+    assert cup.pace_mu == pytest.approx(100.0 - 1.2)
+    assert 7.5 <= base_total - cup_total <= 11.0
 
 
 def test_opening_night_slate_seeds_each_game(tmp_path) -> None:

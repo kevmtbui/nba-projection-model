@@ -34,6 +34,7 @@ from src.simulation.priors import (
     blend_team_form,
     build_player_priors,
     fallback_baseline,
+    home_court_points,
     league_baseline,
     load_player_table,
 )
@@ -435,19 +436,40 @@ def test_short_sample_hats_shrink_toward_the_league_mean() -> None:
 
 
 def test_home_court_prior_fills_a_missing_sample_and_stays_in_band() -> None:
+    assert home_court_points() == pytest.approx(2.0)
     filled = ensure_home_court(_matchup())
-    assert filled.context.hca_pts_per_100 == pytest.approx(2.75)
+    assert filled.context.hca_pts_per_100 == pytest.approx(2.0)
     params = prepare_game(filled)
-    assert params.edge_per_100 == pytest.approx(2.75)
-    assert params.home.ortg == pytest.approx(LEAGUE_ORTG + 1.375)
-    assert params.away.ortg == pytest.approx(LEAGUE_ORTG - 1.375)
+    assert params.edge_per_100 == pytest.approx(2.0)
+    assert params.home.ortg == pytest.approx(LEAGUE_ORTG + 1.0)
+    assert params.away.ortg == pytest.approx(LEAGUE_ORTG - 1.0)
 
     low = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=0.4)))
     high = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=9.0)))
-    kept = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=2.8)))
-    assert low.context.hca_pts_per_100 == pytest.approx(2.5)
-    assert high.context.hca_pts_per_100 == pytest.approx(3.0)
-    assert kept.context.hca_pts_per_100 == pytest.approx(2.8)
+    kept = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=2.2)))
+    assert low.context.hca_pts_per_100 == pytest.approx(1.5)
+    assert high.context.hca_pts_per_100 == pytest.approx(2.5)
+    assert kept.context.hca_pts_per_100 == pytest.approx(2.2)
+
+
+def test_cup_game_drops_the_total_by_about_eight_points() -> None:
+    base = prepare_game(_matchup(pace=PaceBlock(expected_pace=100.0)))
+    cup = prepare_game(
+        _matchup(
+            pace=PaceBlock(expected_pace=100.0),
+            context=ContextBlock(is_cup_game=True),
+        )
+    )
+    assert cup.game_id == base.game_id
+    assert cup.home.ortg == pytest.approx(base.home.ortg - 3.8)
+    assert cup.away.ortg == pytest.approx(base.away.ortg - 3.8)
+    assert cup.pace_mu == pytest.approx(base.pace_mu - 1.2)
+    base_total = base.pace_mu * (base.home.ortg + base.away.ortg) / 100.0
+    cup_total = cup.pace_mu * (cup.home.ortg + cup.away.ortg) / 100.0
+    efficiency_drop = base.pace_mu * (3.8 + 3.8) / 100.0
+    assert efficiency_drop == pytest.approx(7.6)
+    assert 7.5 <= base_total - cup_total <= 11.0
+    assert _matchup(context=ContextBlock(is_cup_game=True)).game_type == "cup"
 
 
 def test_slate_box_score_does_not_enter_the_rotation(tmp_path: Path) -> None:

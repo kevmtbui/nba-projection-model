@@ -54,6 +54,51 @@ def test_blowout_lead_reduces_starter_minutes() -> None:
     assert away_drop < 1.0
 
 
+def test_q3_blowout_trims_starters_and_shifts_minutes_to_the_bench() -> None:
+    roster = np.array(
+        [
+            _row(10, HOME, mpg=36.0, usage=0.30, starter=True, fouls_per_min=0.0),
+            _row(11, HOME, mpg=24.0, usage=0.20, starter=False, fouls_per_min=0.0),
+            _row(12, HOME, mpg=18.0, usage=0.12, starter=False, fouls_per_min=0.0),
+            _row(20, AWAY, mpg=34.0, usage=0.28, starter=True, fouls_per_min=0.0),
+            _row(21, AWAY, mpg=16.0, usage=0.10, starter=False, fouls_per_min=0.0),
+        ],
+        dtype=PLAYER_DTYPE,
+    )
+    params = _params(roster)
+    # Up 20 through three quarters, then the fourth quarter ties the game.
+    # A final-margin rule would leave the starters in. The Q3 margin sits them.
+    blowout = simulate_players(
+        params,
+        _scores(1_500, (8, 6, 6, 0), (0, 0, 0, 20)),
+        _rng(7),
+    )
+    close = simulate_players(
+        params,
+        _scores(1_500, (5, 5, 5, 5), (5, 5, 5, 5)),
+        _rng(7),
+    )
+    starter_drop = close.minutes[:, 0].mean() - blowout.minutes[:, 0].mean()
+    bench_gain = blowout.minutes[:, 1:3].mean(axis=0) - close.minutes[:, 1:3].mean(axis=0)
+    home_close = close.minutes[:, :3].sum(axis=1).mean()
+    home_blowout = blowout.minutes[:, :3].sum(axis=1).mean()
+    assert 6.0 <= starter_drop <= 9.0
+    assert starter_drop == pytest.approx(6.0, abs=0.05)
+    assert float(bench_gain.sum()) == pytest.approx(starter_drop, abs=0.05)
+    assert home_blowout == pytest.approx(home_close, abs=0.05)
+    assert blowout.points[:, 0].mean() < close.points[:, 0].mean()
+    assert blowout.points[:, 1:3].sum(axis=1).mean() > close.points[:, 1:3].sum(axis=1).mean()
+    assert blowout.pra[:, 0].mean() < close.pra[:, 0].mean()
+
+    heavier = simulate_players(
+        params,
+        _scores(1_500, (10, 8, 6, 0), (0, 0, 0, 24)),
+        _rng(7),
+    )
+    heavy_drop = close.minutes[:, 0].mean() - heavier.minutes[:, 0].mean()
+    assert heavy_drop == pytest.approx(9.0, abs=0.05)
+
+
 def test_doubled_foul_rate_increases_fouls_and_cuts_minutes() -> None:
     roster = np.array(
         [

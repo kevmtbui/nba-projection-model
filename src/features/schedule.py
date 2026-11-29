@@ -70,6 +70,78 @@ _SEASON_PREFIX = {
 
 ScheduleLoader = Callable[[date], list[GameMeta]]
 
+# Group-play nights: every game on the slate is an Emirates NBA Cup game.
+# Knockout dates are left out. Those slates mix Cup games with the rest of
+# the league, and those games are marked from gameLabel / gameSubLabel /
+# seriesText instead of the calendar.
+NBA_CUP_GROUP_DATES = frozenset(
+    {
+        # 2024-25 group play.
+        date(2024, 11, 12),
+        date(2024, 11, 15),
+        date(2024, 11, 22),
+        date(2024, 11, 29),
+        date(2024, 12, 3),
+        # 2026-27 group play (NBA.com schedule release, August 2026).
+        date(2026, 10, 30),
+        date(2026, 11, 6),
+        date(2026, 11, 13),
+        date(2026, 11, 20),
+        date(2026, 11, 24),
+        date(2026, 11, 25),
+        date(2026, 11, 27),
+    }
+)
+
+
+def label_is_cup(*labels: object) -> bool:
+    """True when schedule text names the Cup (``Cup`` or ``Emirates NBA Cup``)."""
+    for label in labels:
+        if label is None:
+            continue
+        text = str(label).casefold()
+        if "cup" in text:
+            return True
+    return False
+
+
+def is_nba_cup_game(
+    game_date: date | None,
+    *labels: object,
+    stored: object = None,
+) -> bool:
+    """Cup group play, a Cup label, or an explicit stored flag.
+
+    A stored bool wins. ``None`` falls through to the label and then to the
+    group-play calendar. Knockout games need a label or a CLI override
+    because those dates also carry regular-season games.
+    """
+    flag = _stored_bool(stored)
+    if flag is not None:
+        return flag
+    if label_is_cup(*labels):
+        return True
+    return game_date in NBA_CUP_GROUP_DATES
+
+
+def _stored_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and math.isnan(value):
+            return None
+        return bool(value)
+    text = str(value).strip().casefold()
+    if text in {"", "none", "nan", "null"}:
+        return None
+    if text in {"true", "1", "yes"}:
+        return True
+    if text in {"false", "0", "no"}:
+        return False
+    return None
+
 
 def season_for_date(day: date) -> str:
     """NBA season label. October through June shares the October start year."""
@@ -162,6 +234,7 @@ def games_from_scoreboard(
                 status=_text(_first(row, "GAME_STATUS_TEXT", "gameStatusText"))
                 or ("Final" if played else "Scheduled"),
                 arena=_text(_first(row, "ARENA_NAME", "arenaName")),
+                is_cup_game=is_nba_cup_game(target_date, *_cup_labels(row)),
                 ingested_at=datetime.now(),
             )
         )
@@ -215,6 +288,7 @@ def games_from_schedule_rows(
                 away_score=_clean_int(_first(row, "awayTeam_score")) if played else None,
                 status=status or ("Final" if played else "Scheduled"),
                 arena=_text(_first(row, "arenaName", "ARENA_NAME")),
+                is_cup_game=is_nba_cup_game(game_day, *_cup_labels(row)),
                 ingested_at=datetime.now(),
             )
         )
@@ -250,6 +324,7 @@ def games_from_odds_events(events: Sequence[Any], target_date: date) -> list[Gam
                 home_team_tricode=home[1],
                 away_team_tricode=away[1],
                 status="Scheduled",
+                is_cup_game=is_nba_cup_game(target_date),
                 ingested_at=datetime.now(),
             )
         )
@@ -390,6 +465,14 @@ def _is_final(status: Any, code: Any) -> bool:
         return True
     number = _clean_int(code)
     return number == 3
+
+
+def _cup_labels(row: Mapping[str, Any]) -> tuple[str | None, ...]:
+    return (
+        _text(_first(row, "GAME_LABEL", "gameLabel")),
+        _text(_first(row, "GAME_SUB_LABEL", "gameSubLabel", "game_sub_label")),
+        _text(_first(row, "SERIES_TEXT", "seriesText", "series_text")),
+    )
 
 
 def _first(row: Mapping[str, Any], *names: str) -> Any:

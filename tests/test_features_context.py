@@ -7,8 +7,15 @@ from datetime import date
 import polars as pl
 import pytest
 
-from src.features.config import ALTITUDE_FT, HCA_PRIOR_STRENGTH
+from src.features.config import (
+    ALTITUDE_FT,
+    HCA_BASELINE_PER_100,
+    HCA_MAX_PER_100,
+    HCA_MIN_PER_100,
+    HCA_PRIOR_STRENGTH,
+)
 from src.features.context import matchup_context, utc_offset_hours
+from src.features.schedule import games_from_scoreboard, is_nba_cup_game
 from src.features.reference import (
     NBA_TEAM_IDS,
     haversine_miles,
@@ -112,12 +119,84 @@ def test_hca_shrinks_team_edge_toward_the_league() -> None:
         ]
     )
     rows = {row["game_id"]: row for row in matchup_context(games, possessions, matchups, target_date=TIP).iter_rows(named=True)}
-    # Home edges 20 and 10. League 15. Lakers n=1 → (20 + 20*15) / 21.
-    league = 15.0
+    # One Lakers home game at +20 per 100, shrunk toward the +2.0 baseline, then clamped.
+    raw = (20.0 + HCA_PRIOR_STRENGTH * HCA_BASELINE_PER_100) / (1 + HCA_PRIOR_STRENGTH)
     assert rows["slate"]["hca_pts_per_100"] == pytest.approx(
-        (20.0 + HCA_PRIOR_STRENGTH * league) / (1 + HCA_PRIOR_STRENGTH)
+        min(max(raw, HCA_MIN_PER_100), HCA_MAX_PER_100)
     )
-    assert rows["new"]["hca_pts_per_100"] == pytest.approx(league)
+    assert HCA_MIN_PER_100 <= rows["slate"]["hca_pts_per_100"] <= HCA_MAX_PER_100
+    assert rows["new"]["hca_pts_per_100"] == pytest.approx(HCA_BASELINE_PER_100)
+    assert rows["slate"]["is_cup_game"] is False
+
+
+def test_cup_group_date_and_schedule_label_mark_the_game() -> None:
+    cup_night = date(2026, 11, 27)
+    games = pl.DataFrame(
+        [
+            {
+                "game_id": "cup",
+                "game_date": date(2026, 11, 20),
+                "home_team_id": LAKERS,
+                "away_team_id": WARRIORS,
+                "arena": "Crypto.com Arena",
+            }
+        ]
+    )
+    possessions = pl.DataFrame(
+        schema={
+            "game_id": pl.String,
+            "offense_team_id": pl.Int64,
+            "points_scored": pl.Float64,
+            "is_garbage_time": pl.Boolean,
+            "is_low_leverage": pl.Boolean,
+        }
+    )
+    group = matchup_context(
+        games,
+        possessions,
+        pl.DataFrame(
+            [{"game_id": "cup", "home_team_id": LAKERS, "away_team_id": WARRIORS, "arena": "Crypto.com Arena"}]
+        ),
+        target_date=cup_night,
+    ).row(0, named=True)
+    assert group["is_cup_game"] is True
+
+    labeled = matchup_context(
+        games,
+        possessions,
+        pl.DataFrame(
+            [
+                {
+                    "game_id": "ko",
+                    "home_team_id": LAKERS,
+                    "away_team_id": WARRIORS,
+                    "arena": "Crypto.com Arena",
+                    "gameLabel": "Emirates NBA Cup",
+                    "seriesText": "West Quarterfinal",
+                }
+            ]
+        ),
+        target_date=date(2026, 12, 4),
+    ).row(0, named=True)
+    assert labeled["is_cup_game"] is True
+    assert is_nba_cup_game(date(2026, 11, 28)) is False
+    assert is_nba_cup_game(date(2026, 12, 4), "Emirates NBA Cup") is True
+    assert is_nba_cup_game(date(2026, 12, 4), stored=False) is False
+
+    loaded = games_from_scoreboard(
+        [
+            {
+                "GAME_ID": "0022600999",
+                "HOME_TEAM_ID": LAKERS,
+                "VISITOR_TEAM_ID": WARRIORS,
+                "GAME_STATUS_TEXT": "7:00 pm ET",
+                "GAME_LABEL": "Emirates NBA Cup",
+            }
+        ],
+        [],
+        target_date=date(2026, 12, 4),
+    )
+    assert loaded[0].is_cup_game is True
 
 
 def test_rest_cap_b2b_and_three_in_four() -> None:

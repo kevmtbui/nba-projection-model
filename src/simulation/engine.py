@@ -27,7 +27,7 @@ from src.simulation.distributions import (
     total_distribution,
 )
 from src.simulation.parameters import GameParameters, ensure_home_court, prepare_game
-from src.simulation.players import PlayerDraws, simulate_players
+from src.simulation.players import PlayerDraws, quarter_margins, simulate_players
 from src.simulation.priors import (
     LeagueBaseline,
     blend_team_form,
@@ -61,10 +61,13 @@ def run_game(
 ) -> GameDraws:
     """Draw ``n_sims`` games from an in-memory parameter set."""
     scoring = simulate_scoring(params, n_sims=n_sims, seed=seed)
+    q3_margin, final_margin = quarter_margins(scoring)
     players = simulate_players(
         params,
         scoring,
         np.random.Generator(np.random.PCG64(seed)),
+        q3_margin=q3_margin,
+        final_margin=final_margin,
     )
     return GameDraws(
         game_id=params.game_id,

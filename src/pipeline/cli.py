@@ -14,7 +14,7 @@ from src.markets import load_snapshot, normalize
 from src.pipeline.boxscore import format_player_box_scores
 from src.pipeline.discord import extra_picks_webhook, post_picks, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
-from src.pipeline.runner import run_slate
+from src.pipeline.runner import pretip_check, run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
 from src.simulation.config import N_SIMS
 from src.sizing.schema import BetSlip
@@ -42,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--n-sims", type=int, default=N_SIMS)
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
+    run.add_argument(
+        "--pretip-rerun",
+        action="store_true",
+        help="Rerun only when the injury report has a new Out since the afternoon snapshot",
+    )
+    _cup_args(run)
     run.add_argument("--show-players", action="store_true", help="Print simulated player box scores")
     run.add_argument(
         "--charts",
@@ -57,6 +63,22 @@ def build_parser() -> argparse.ArgumentParser:
     close.add_argument("--method", default="multiplicative")
     close.add_argument("--aggregation", default="weighted")
 
+    check = sub.add_parser(
+        "pretip-check",
+        parents=[common],
+        help="Rerun the slate when a player is newly ruled Out",
+    )
+    check.add_argument("--date", required=True, type=_parse_date)
+    check.add_argument("--bankroll", type=float, default=10_000.0)
+    check.add_argument("--offline", action="store_true", help="Read the local odds fixture")
+    check.add_argument("--snapshot", type=Path, default=None, help="Odds snapshot JSON")
+    check.add_argument("--n-sims", type=int, default=N_SIMS)
+    check.add_argument("--seed", type=int, default=0)
+    check.add_argument("--record", action="store_true", help="Append newly unlocked tickets")
+    check.add_argument("--show-players", action="store_true", help="Print simulated player box scores")
+    _cup_args(check)
+    _discord_args(check)
+
     grade = sub.add_parser("grade", parents=[common], help="Settle one date against the lake")
     grade.add_argument("--date", required=True, type=_parse_date)
     _discord_args(grade)
@@ -70,6 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -> int:
     args = build_parser().parse_args(argv)
     lake = ParquetLake(args.lake) if args.lake is not None else ParquetLake()
+    if args.command == "pretip-check" or (args.command == "run" and args.pretip_rerun):
+        return _run_pretip(args, lake, client)
+
     if args.command == "run":
         priced = run_slate(
             args.date,
@@ -81,6 +106,7 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             seed=args.seed,
             injuries=args.injuries,
             no_injuries=args.no_injuries,
+            cup=_cup_value(args),
         )
         _print_slip(priced.slip)
         if args.show_players:
@@ -157,6 +183,65 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             post_report(summary, url=args.discord_url, client=client)
         return 0
     return 2
+
+
+def _run_pretip(args: argparse.Namespace, lake: ParquetLake, client: httpx.Client | None) -> int:
+    result = pretip_check(
+        args.date,
+        args.bankroll,
+        lake=lake,
+        offline=getattr(args, "offline", False),
+        snapshot_path=getattr(args, "snapshot", None),
+        n_sims=args.n_sims,
+        seed=args.seed,
+        record=args.record,
+        ledger=args.ledger,
+        cup=_cup_value(args),
+    )
+    names = ",".join(str(player_id) for player_id in result.new_outs) or "none"
+    print(f"pretip reran={str(result.reran).lower()} new_outs={names} recorded={result.recorded}")
+    if not result.reran or result.run is None:
+        return 0
+    priced = result.run
+    _print_slip(priced.slip)
+    if args.show_players:
+        table = format_player_box_scores(priced.simulations, priced.slate, priced.pairs)
+        if table:
+            print()
+            print(table)
+    if _wants_discord(args, client):
+        post_slip(
+            priced.slip,
+            url=args.discord_url,
+            client=client,
+            simulations=priced.simulations,
+            slate=priced.slate,
+            pairs=priced.pairs,
+        )
+        picks_url = extra_picks_webhook(args.discord_url)
+        if picks_url:
+            post_picks(
+                priced.slip,
+                url=picks_url,
+                client=client,
+                pairs=priced.pairs,
+                simulations=priced.simulations,
+            )
+    return 0
+
+
+def _cup_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cup", action="store_true", help="Price every game as an NBA Cup game")
+    group.add_argument("--no-cup", action="store_true", help="Price every game as a regular-season game")
+
+
+def _cup_value(args: argparse.Namespace) -> bool | None:
+    if getattr(args, "cup", False):
+        return True
+    if getattr(args, "no_cup", False):
+        return False
+    return None
 
 
 def _print_slip(slip: BetSlip) -> None:
