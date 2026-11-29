@@ -27,7 +27,12 @@ DISPLAY_MINUTES = 20.0
 
 @dataclass(frozen=True)
 class PlayerAverage:
-    """One player's simulation averages and the points, rebounds, and assists IQR."""
+    """One player's simulation averages and the 25th–75th percentile band.
+
+    ``pts_p25`` through ``threes_p75`` are the stored Monte Carlo percentiles.
+    The ``points_p25`` names are the same numbers, kept for the box-score line.
+    A missing percentile stays ``None`` so a legacy record still prints.
+    """
 
     player_id: int
     team_id: int
@@ -38,12 +43,40 @@ class PlayerAverage:
     assists: float
     fg3m: float
     pra: float
-    points_p25: float
-    points_p75: float
-    rebounds_p25: float
-    rebounds_p75: float
-    assists_p25: float
-    assists_p75: float
+    pts_p25: float | None = None
+    pts_p75: float | None = None
+    reb_p25: float | None = None
+    reb_p75: float | None = None
+    ast_p25: float | None = None
+    ast_p75: float | None = None
+    pra_p25: float | None = None
+    pra_p75: float | None = None
+    threes_p25: float | None = None
+    threes_p75: float | None = None
+
+    @property
+    def points_p25(self) -> float | None:
+        return self.pts_p25
+
+    @property
+    def points_p75(self) -> float | None:
+        return self.pts_p75
+
+    @property
+    def rebounds_p25(self) -> float | None:
+        return self.reb_p25
+
+    @property
+    def rebounds_p75(self) -> float | None:
+        return self.reb_p75
+
+    @property
+    def assists_p25(self) -> float | None:
+        return self.ast_p25
+
+    @property
+    def assists_p75(self) -> float | None:
+        return self.ast_p75
 
 
 @dataclass(frozen=True)
@@ -85,7 +118,18 @@ def projected_threes(minutes: float, fg3m_per_min: float) -> float:
 
 
 def player_average(player: PlayerStatDistribution) -> PlayerAverage:
-    """Copy one player's means and the 25th and 75th percentiles."""
+    """Copy one player's means and the 25th and 75th percentiles.
+
+    Stored ``pts_p25`` fields win. A record that only has the quantile grid
+    uses 0.25 and 0.75 from that grid. A grid without those probabilities
+    leaves the band unset.
+    """
+    pts_p25 = _percentile(player, "pts_p25", player.points, 0.25)
+    pts_p75 = _percentile(player, "pts_p75", player.points, 0.75)
+    reb_p25 = _percentile(player, "reb_p25", player.rebounds, 0.25)
+    reb_p75 = _percentile(player, "reb_p75", player.rebounds, 0.75)
+    ast_p25 = _percentile(player, "ast_p25", player.assists, 0.25)
+    ast_p75 = _percentile(player, "ast_p75", player.assists, 0.75)
     return PlayerAverage(
         player_id=player.player_id,
         team_id=player.team_id,
@@ -96,12 +140,16 @@ def player_average(player: PlayerStatDistribution) -> PlayerAverage:
         assists=player.assists.mean,
         fg3m=player.fg3m.mean,
         pra=player.pra.mean,
-        points_p25=_quantile(player.points, 0.25),
-        points_p75=_quantile(player.points, 0.75),
-        rebounds_p25=_quantile(player.rebounds, 0.25),
-        rebounds_p75=_quantile(player.rebounds, 0.75),
-        assists_p25=_quantile(player.assists, 0.25),
-        assists_p75=_quantile(player.assists, 0.75),
+        pts_p25=pts_p25,
+        pts_p75=pts_p75,
+        reb_p25=reb_p25,
+        reb_p75=reb_p75,
+        ast_p25=ast_p25,
+        ast_p75=ast_p75,
+        pra_p25=_percentile(player, "pra_p25", player.pra, 0.25),
+        pra_p75=_percentile(player, "pra_p75", player.pra, 0.75),
+        threes_p25=_percentile(player, "threes_p25", player.fg3m, 0.25),
+        threes_p75=_percentile(player, "threes_p75", player.fg3m, 0.75),
     )
 
 
@@ -147,9 +195,9 @@ def compact_player_line(player: PlayerAverage, *, name_width: int | None = None)
     name = player.player_name if name_width is None else _fit_name(player.player_name, name_width)
     return (
         f"{name}  {player.minutes:.1f}  "
-        f"{player.points:.1f} ({_bound(player.points_p25)}-{_bound(player.points_p75)})  "
-        f"{player.rebounds:.1f} ({_bound(player.rebounds_p25)}-{_bound(player.rebounds_p75)})  "
-        f"{player.assists:.1f} ({_bound(player.assists_p25)}-{_bound(player.assists_p75)})  "
+        f"{player.points:.1f}{_span(player.points_p25, player.points_p75)}  "
+        f"{player.rebounds:.1f}{_span(player.rebounds_p25, player.rebounds_p75)}  "
+        f"{player.assists:.1f}{_span(player.assists_p25, player.assists_p75)}  "
         f"{player.fg3m:.1f}"
     )
 
@@ -258,12 +306,31 @@ def _fit_name(name: str, width: int) -> str:
     return name[: width - 3] + "..."
 
 
+def _span(low: float | None, high: float | None) -> str:
+    if low is None or high is None:
+        return ""
+    return f" ({_bound(low)}-{_bound(high)})"
+
+
 def _bound(value: float) -> str:
     return str(int(round(value)))
 
 
-def _quantile(stat: StatSummary, probability: float) -> float:
+def _percentile(
+    player: PlayerStatDistribution,
+    field: str,
+    stat: StatSummary,
+    probability: float,
+) -> float | None:
+    """Stored percentile, otherwise the matching quantile, otherwise nothing."""
+    explicit = getattr(player, field, None)
+    if explicit is not None:
+        return float(explicit)
+    return _quantile(stat, probability)
+
+
+def _quantile(stat: StatSummary, probability: float) -> float | None:
     for grid, value in zip(stat.quantiles.q, stat.quantiles.value):
         if abs(grid - probability) < 1e-9:
-            return value
-    raise ValueError(f"quantile grid has no {probability}")
+            return float(value)
+    return None

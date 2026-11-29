@@ -112,7 +112,11 @@ class TeamTotalDistribution(BaseModel):
 
 
 class PlayerStatDistribution(BaseModel):
-    """Box-score marginals. PRA quantiles are taken on the per-draw sum."""
+    """Box-score marginals. PRA quantiles are taken on the per-draw sum.
+
+    ``pts_p25`` through ``threes_p75`` are the Monte Carlo 25th and 75th
+    percentiles. They stay unset when a caller only supplied the quantile grid.
+    """
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -125,6 +129,16 @@ class PlayerStatDistribution(BaseModel):
     fg3m: StatSummary
     pra: StatSummary
     minutes: StatSummary
+    pts_p25: float | None = Field(default=None, ge=0.0)
+    pts_p75: float | None = Field(default=None, ge=0.0)
+    reb_p25: float | None = Field(default=None, ge=0.0)
+    reb_p75: float | None = Field(default=None, ge=0.0)
+    ast_p25: float | None = Field(default=None, ge=0.0)
+    ast_p75: float | None = Field(default=None, ge=0.0)
+    pra_p25: float | None = Field(default=None, ge=0.0)
+    pra_p75: float | None = Field(default=None, ge=0.0)
+    threes_p25: float | None = Field(default=None, ge=0.0)
+    threes_p75: float | None = Field(default=None, ge=0.0)
 
 
 class GameSimulation(BaseModel):

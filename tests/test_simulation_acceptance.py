@@ -10,6 +10,7 @@ import pytest
 
 from src.features.schema import ContextBlock, MatchupSlate, MatchupVector, PaceBlock
 from src.simulation import prepare_game, run_game, simulate_matchup, simulate_slate, summarize
+from src.simulation.distributions import player_projection_frame
 from src.simulation.config import LEAGUE_ORTG, PACE_MAX, PACE_MIN, PPP_MAX, PPP_MIN, QUANTILE_GRID
 from src.simulation.parameters import ensure_home_court
 from src.simulation.engine import GameDraws
@@ -75,6 +76,22 @@ def test_summary_uses_the_integer_sample() -> None:
     assert sim.players[0].pra.mean == pytest.approx(4.5)
     assert sim.players[0].minutes.mean == pytest.approx(30.0)
     assert sim.players[0].player_name == "A"
+    player = sim.players[0]
+    assert player.pts_p25 == pytest.approx(float(np.percentile(points[:, 0], 25)))
+    assert player.pts_p75 == pytest.approx(float(np.percentile(points[:, 0], 75)))
+    assert player.reb_p25 == pytest.approx(float(np.percentile(rebounds[:, 0], 25)))
+    assert player.reb_p75 == pytest.approx(float(np.percentile(rebounds[:, 0], 75)))
+    assert player.ast_p25 == pytest.approx(float(np.percentile(assists[:, 0], 25)))
+    assert player.ast_p75 == pytest.approx(float(np.percentile(assists[:, 0], 75)))
+    assert player.threes_p25 == pytest.approx(float(np.percentile(fg3m[:, 0], 25)))
+    assert player.threes_p75 == pytest.approx(float(np.percentile(fg3m[:, 0], 75)))
+    assert player.pra_p25 == pytest.approx(float(np.percentile(pra[:, 0], 25)))
+    assert player.pra_p75 == pytest.approx(float(np.percentile(pra[:, 0], 75)))
+    assert player.pts_p25 <= player.points.mean <= player.pts_p75
+    assert player.reb_p25 <= player.rebounds.mean <= player.reb_p75
+    assert player.ast_p25 <= player.assists.mean <= player.ast_p75
+    assert player.threes_p25 <= player.fg3m.mean <= player.threes_p75
+    assert player.pra_p25 <= player.pra.mean <= player.pra_p75
 
 
 def test_run_game_and_summarize_meet_the_phase_contract() -> None:
@@ -110,6 +127,50 @@ def test_run_game_and_summarize_meet_the_phase_contract() -> None:
     assert sim.n_sims == 10_000
     assert sim.seed == 0
     assert sim.game_id == "0022400001"
+
+
+def test_projection_frame_percentiles_follow_each_player_column() -> None:
+    points = np.array([[10.0, 1.0], [20.0, 3.0], [30.0, 5.0], [40.0, 7.0]])
+    rebounds = np.array([[2.0, 0.0], [4.0, 2.0], [6.0, 4.0], [8.0, 6.0]])
+    assists = np.array([[1.0, 1.0], [3.0, 1.0], [5.0, 1.0], [7.0, 1.0]])
+    threes = np.array([[0.0, 2.0], [1.0, 2.0], [2.0, 2.0], [3.0, 2.0]])
+    pra = points + rebounds + assists
+    frame = player_projection_frame(
+        np.array([11, 12]),
+        np.array([HOME, HOME]),
+        ("A", "B"),
+        points,
+        rebounds,
+        assists,
+        threes,
+        pra,
+    )
+    expected = {
+        "pts": points,
+        "reb": rebounds,
+        "ast": assists,
+        "threes": threes,
+        "pra": pra,
+    }
+    for name, sample in expected.items():
+        low, high = np.percentile(sample, [25, 75], axis=0)
+        assert frame[name].to_list() == pytest.approx(sample.mean(axis=0).tolist())
+        assert frame[f"{name}_p25"].to_list() == pytest.approx(np.ravel(low).tolist())
+        assert frame[f"{name}_p75"].to_list() == pytest.approx(np.ravel(high).tolist())
+        assert np.all(frame[f"{name}_p25"].to_numpy() <= frame[name].to_numpy())
+        assert np.all(frame[name].to_numpy() <= frame[f"{name}_p75"].to_numpy())
+    empty = player_projection_frame(
+        np.zeros(0, dtype=np.int64),
+        np.zeros(0, dtype=np.int64),
+        (),
+        np.zeros((4, 0)),
+        np.zeros((4, 0)),
+        np.zeros((4, 0)),
+        np.zeros((4, 0)),
+        np.zeros((4, 0)),
+    )
+    assert empty.height == 0
+    assert "pra_p75" in empty.columns
 
 
 def test_home_court_baseline_and_cup_total() -> None:

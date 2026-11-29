@@ -4,7 +4,9 @@
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
 ``DISCORD_WEBHOOK_URL`` gets one message: the recommended bets, then each
 simulated game with five players per team (points, rebounds, assists, threes,
-and PRA). Those games are packed into as many embeds as the message needs.
+and PRA). Each counting stat prints its mean and the integer 25th–75th
+percentile band when that band is on the player record. Those games are
+packed into as many embeds as the message needs.
 Each description stays at or under 3,900 characters and the message stays at
 or under 5,850. A slate that still does not fit shortens the rotation, first
 to four per team. The post is never split into a second message. A slate with
@@ -658,11 +660,48 @@ def _rotation_by_pra(
 
 
 def _player_stat_line(player: PlayerAverage) -> str:
+    """Mean and, when present, the integer-rounded 25th–75th band.
+
+    A legacy player with no ``p25``/``p75`` fields keeps the average-only line.
+    """
+    points_lo, points_hi = _ends(player, (("pts_p25", "pts_p75"), ("points_p25", "points_p75")))
+    rebounds_lo, rebounds_hi = _ends(player, (("reb_p25", "reb_p75"), ("rebounds_p25", "rebounds_p75")))
+    assists_lo, assists_hi = _ends(player, (("ast_p25", "ast_p75"), ("assists_p25", "assists_p75")))
+    threes_lo, threes_hi = _ends(player, (("threes_p25", "threes_p75"), ("fg3m_p25", "fg3m_p75")))
+    pra_lo, pra_hi = _ends(player, (("pra_p25", "pra_p75"),))
     return (
         f"`{player.player_name}` "
-        f"{player.points:.1f}p / {player.rebounds:.1f}r / {player.assists:.1f}a / "
-        f"{player.fg3m:.1f} 3m (**{player.pra:.1f} PRA**)"
+        f"{player.points:.1f}p{_iqr(points_lo, points_hi)} / "
+        f"{player.rebounds:.1f}r{_iqr(rebounds_lo, rebounds_hi)} / "
+        f"{player.assists:.1f}a{_iqr(assists_lo, assists_hi)} / "
+        f"{player.fg3m:.1f} 3m{_iqr(threes_lo, threes_hi)} "
+        f"(**{player.pra:.1f} PRA**{_iqr(pra_lo, pra_hi)})"
     )
+
+
+def _ends(player: object, pairs: tuple[tuple[str, str], ...]) -> tuple[float | None, float | None]:
+    """First complete percentile pair on ``player``. Missing fields stay blank."""
+    for low_name, high_name in pairs:
+        low = _number(getattr(player, low_name, None))
+        high = _number(getattr(player, high_name, None))
+        if low is not None and high is not None:
+            return low, high
+    return None, None
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _iqr(low: float | None, high: float | None) -> str:
+    if low is None or high is None:
+        return ""
+    return f" ({int(round(low))}\u2013{int(round(high))})"
 
 
 def _bets_block(

@@ -4,6 +4,10 @@ Integer PMFs cover every point from the sample minimum to the maximum.
 Quantiles are the linear estimates at 0.05, 0.10, 0.25, 0.50, 0.75, 0.90,
 and 0.95. The fair home spread negates the 0.50 home-margin quantile.
 ``over_prob`` is P(total >= k) on that integer total grid.
+
+Player projections also store the 25th and 75th percentiles of each counting
+stat. Those two numbers come from ``np.percentile`` on the simulation axis,
+next to the draw mean.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
+import polars as pl
 
 from src.simulation.config import QUANTILE_GRID
 from src.simulation.schema import (
@@ -73,6 +78,69 @@ def team_total_distribution(
     )
 
 
+_PROJECTION_SCHEMA = {
+    "player_id": pl.Int64,
+    "team_id": pl.Int64,
+    "player_name": pl.String,
+    "pts": pl.Float64,
+    "pts_p25": pl.Float64,
+    "pts_p75": pl.Float64,
+    "reb": pl.Float64,
+    "reb_p25": pl.Float64,
+    "reb_p75": pl.Float64,
+    "ast": pl.Float64,
+    "ast_p25": pl.Float64,
+    "ast_p75": pl.Float64,
+    "threes": pl.Float64,
+    "threes_p25": pl.Float64,
+    "threes_p75": pl.Float64,
+    "pra": pl.Float64,
+    "pra_p25": pl.Float64,
+    "pra_p75": pl.Float64,
+}
+
+
+def player_projection_frame(
+    player_id: np.ndarray,
+    team_id: np.ndarray,
+    player_names: tuple[str, ...],
+    points: np.ndarray,
+    rebounds: np.ndarray,
+    assists: np.ndarray,
+    threes: np.ndarray,
+    pra: np.ndarray,
+) -> pl.DataFrame:
+    """One row per player: draw mean plus the 25th and 75th percentiles.
+
+    Percentiles use ``np.percentile(samples, [25, 75], axis=0)`` so each
+    column of a ``(n_sims, n_players)`` array stays aligned with that player.
+    """
+    ids = np.asarray(player_id)
+    n_players = int(ids.shape[0])
+    if len(player_names) != n_players:
+        raise ValueError("player names must align with the roster")
+    if n_players == 0:
+        return pl.DataFrame(schema=_PROJECTION_SCHEMA)
+    samples = {
+        "pts": points,
+        "reb": rebounds,
+        "ast": assists,
+        "threes": threes,
+        "pra": pra,
+    }
+    columns: dict[str, object] = {
+        "player_id": np.asarray(ids, dtype=np.int64),
+        "team_id": np.asarray(team_id, dtype=np.int64),
+        "player_name": list(player_names),
+    }
+    for name, values in samples.items():
+        average, low, high = _avg_and_percentiles(values, n_players)
+        columns[name] = average
+        columns[f"{name}_p25"] = low
+        columns[f"{name}_p75"] = high
+    return pl.DataFrame(columns, schema=_PROJECTION_SCHEMA)
+
+
 def player_distributions(
     player_id: np.ndarray,
     team_id: np.ndarray,
@@ -88,24 +156,63 @@ def player_distributions(
     n_players = int(np.asarray(player_id).shape[0])
     if n_players == 0:
         return []
-    if len(player_names) != n_players:
-        raise ValueError("player names must align with the roster")
+    projected = player_projection_frame(
+        player_id,
+        team_id,
+        player_names,
+        points,
+        rebounds,
+        assists,
+        fg3m,
+        pra,
+    )
     rows: list[PlayerStatDistribution] = []
-    for index in range(n_players):
+    for index, record in enumerate(projected.iter_rows(named=True)):
         rows.append(
             PlayerStatDistribution(
-                player_id=int(player_id[index]),
-                team_id=int(team_id[index]),
-                player_name=player_names[index],
+                player_id=int(record["player_id"]),
+                team_id=int(record["team_id"]),
+                player_name=str(record["player_name"]),
                 points=_stat(points[:, index]),
                 rebounds=_stat(rebounds[:, index]),
                 assists=_stat(assists[:, index]),
                 fg3m=_stat(fg3m[:, index]),
                 pra=_stat(pra[:, index]),
                 minutes=_stat(minutes[:, index]),
+                pts_p25=float(record["pts_p25"]),
+                pts_p75=float(record["pts_p75"]),
+                reb_p25=float(record["reb_p25"]),
+                reb_p75=float(record["reb_p75"]),
+                ast_p25=float(record["ast_p25"]),
+                ast_p75=float(record["ast_p75"]),
+                pra_p25=float(record["pra_p25"]),
+                pra_p75=float(record["pra_p75"]),
+                threes_p25=float(record["threes_p25"]),
+                threes_p75=float(record["threes_p75"]),
             )
         )
     return rows
+
+
+def _avg_and_percentiles(
+    samples: np.ndarray,
+    n_players: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mean and ``np.percentile(samples, [25, 75], axis=0)`` for one stat."""
+    values = np.asarray(samples, dtype=np.float64)
+    if values.ndim == 1:
+        values = values.reshape(-1, 1)
+    if values.shape[1] != n_players:
+        raise ValueError("stat draws must have one column per player")
+    if values.shape[0] == 0:
+        raise ValueError("distribution sample is empty")
+    average = np.ravel(values.mean(axis=0))
+    low, high = np.percentile(values, [25, 75], axis=0)
+    return (
+        average.astype(np.float64, copy=False),
+        np.ravel(low).astype(np.float64, copy=False),
+        np.ravel(high).astype(np.float64, copy=False),
+    )
 
 
 def _stat(values: np.ndarray) -> StatSummary:
