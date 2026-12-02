@@ -1131,7 +1131,7 @@ def _total_chars(embeds: list[dict[str, Any]]) -> int:
 
 
 def _pct(value: float | None) -> str:
-    if value is None:
+    if value is None or not math.isfinite(value):
         return "n/a"
     return f"{value * 100:.2f}%"
 

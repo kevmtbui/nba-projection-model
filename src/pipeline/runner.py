@@ -20,7 +20,7 @@ from src.features import build_matchup_vectors
 from src.features.io import scan_history, scan_slate
 from src.features.rosters import load_rosters
 from src.features.schedule import _eastern_date, fetch_live_games, team_id_for_name
-from src.features.schema import MatchupSlate, apply_cup_override
+from src.features.schema import MatchupSlate, MatchupVector, apply_cup_override
 from src.ingestion.injuries import (
     afternoon_snapshot_path,
     ingest_injuries,
@@ -607,6 +607,37 @@ def _preserve_afternoon_snapshot(path: Path) -> None:
     if dest.exists() or not path.exists():
         return
     dest.write_bytes(path.read_bytes())
+
+
+def close_slate(target_date: date, lake: ParquetLake) -> MatchupSlate:
+    """Identity-only slate used to attach NBA game ids to a closing board.
+
+    The close job does not need pace or injury features. It needs the teams
+    on ``target_date`` so an Odds API event, which has no NBA ``game_id``,
+    can be joined to the ticket that was recorded in the afternoon.
+    """
+    frame = scan_slate(lake, target_date).collect()
+    games: dict[str, MatchupVector] = {}
+    if not frame.is_empty():
+        for row in frame.iter_rows(named=True):
+            vector = MatchupVector(
+                game_id=str(row["game_id"]),
+                season=str(row["season"]),
+                home_team_id=int(row["home_team_id"]),
+                away_team_id=int(row["away_team_id"]),
+            )
+            games[vector.game_id] = vector
+    return MatchupSlate(target_date=target_date, feature_cutoff=target_date, games=games)
+
+
+def prepare_closing_pairs(snapshot: OddsSnapshot, slate: MatchupSlate) -> list[MarketPair]:
+    """Normalize a closing board onto the slate's NBA game ids.
+
+    A live Odds API payload has an event id and team names, not the
+    10-digit ``game_id`` stored on the ledger. Without this map every open
+    ticket is unmatched and the morning report prints Mean CLV as n/a.
+    """
+    return normalize(snapshot, game_ids=_event_game_ids(snapshot, slate))
 
 
 def _event_game_ids(snapshot: OddsSnapshot, slate: MatchupSlate) -> dict[str, str]:

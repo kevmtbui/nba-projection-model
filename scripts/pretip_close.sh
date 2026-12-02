@@ -3,7 +3,7 @@ cd "$HOME/VSCODE/nba-projection-model" || exit 1
 source .venv/bin/activate
 set -a; [ -f .env ] && source .env; set +a
 
-TODAY=$(date +%Y-%m-%d)
+TODAY=$(TZ=America/New_York date +%Y-%m-%d)
 python - <<PY
 from src.markets.odds import OddsClient
 

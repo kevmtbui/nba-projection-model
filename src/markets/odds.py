@@ -11,6 +11,7 @@ import json
 import math
 import os
 import time
+from datetime import datetime, timezone
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -205,7 +206,8 @@ class OddsClient:
         odds_format: OddsFormat | str = OddsFormat.american,
     ) -> OddsSnapshot:
         """Featured markets for upcoming events. The response is a list."""
-        return self._get(f"/sports/{sport}/odds", regions=regions, markets=markets, odds_format=odds_format)
+        snapshot = self._get(f"/sports/{sport}/odds", regions=regions, markets=markets, odds_format=odds_format)
+        return _stamp_fetched_at(snapshot)
 
     def fetch_event(
         self,
@@ -267,6 +269,13 @@ def _api_key(api_key: str | None) -> str:
     if not cleaned:
         raise ValueError("odds API key is required")
     return cleaned
+
+
+def _stamp_fetched_at(snapshot: OddsSnapshot) -> OddsSnapshot:
+    """Record when the board was pulled so a later close can require pre-tip quotes."""
+    if snapshot.fetched_at is not None:
+        return snapshot
+    return snapshot.model_copy(update={"fetched_at": datetime.now(timezone.utc)})
 
 
 def _game_id(event: OddsEvent, game_ids: Mapping[str, str] | None) -> str | None:

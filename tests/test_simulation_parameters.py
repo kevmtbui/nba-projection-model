@@ -15,6 +15,7 @@ from src.schemas import GameMeta, PlayerBoxScore
 from src.simulation import MarginDistribution, QuantileSet, prepare_game
 from src.simulation.engine import run_game, summarize
 from src.simulation.config import (
+    CREATOR_SCRATCH_ORTG_MAX,
     FORM_PRIOR_GAMES,
     LEAGUE_EFG,
     LEAGUE_ORTG,
@@ -28,7 +29,7 @@ from src.simulation.config import (
     USAGE_CAP,
     USAGE_REDIST_TEMPERATURE,
 )
-from src.simulation.parameters import ensure_home_court, structural_ppp
+from src.simulation.parameters import GameParameters, ensure_home_court, structural_ppp
 from src.simulation.priors import (
     baseline_from_frames,
     blend_team_form,
@@ -531,6 +532,111 @@ def test_possession_sample_replaces_rates_with_a_positive_denominator() -> None:
     assert baseline.pace == pytest.approx(100.0)
 
 
+def test_creator_scratch_cuts_team_points_more_than_a_bench_out() -> None:
+    healthy_rows = _creator_rotation()
+    star_rows = _creator_rotation()
+    bench_rows = _creator_rotation()
+    healthy = _rotation(healthy_rows, out=None)
+    star = _rotation(star_rows, out=1)
+    bench = _rotation(bench_rows, out=2)
+    matchup = _matchup(pace=PaceBlock(expected_pace=100.0))
+    base = prepare_game(matchup, healthy)
+    without_star = prepare_game(matchup, star)
+    without_bench = prepare_game(matchup, bench)
+
+    star_ortg = base.home.ortg - without_star.home.ortg
+    bench_ortg = base.home.ortg - without_bench.home.ortg
+    assert 1.5 <= star_ortg <= CREATOR_SCRATCH_ORTG_MAX + 1e-9
+    assert bench_ortg < 0.25
+    assert star_ortg > bench_ortg + 1.2
+    assert without_star.away.ortg == pytest.approx(base.away.ortg)
+    assert without_bench.away.ortg == pytest.approx(base.away.ortg)
+
+    base_home, base_total, base_margin = _projected(base)
+    star_home, star_total, star_margin = _projected(without_star)
+    bench_home, bench_total, bench_margin = _projected(without_bench)
+    assert base_home - star_home > base_home - bench_home + 1.2
+    assert base_total - star_total > base_total - bench_total + 1.2
+    assert base_margin - star_margin > base_margin - bench_margin + 1.2
+
+    base_draws = summarize(run_game(base, n_sims=2_000, seed=3))
+    star_draws = summarize(run_game(without_star, n_sims=2_000, seed=3))
+    bench_draws = summarize(run_game(without_bench, n_sims=2_000, seed=3))
+    star_total_drop = base_draws.total.mean - star_draws.total.mean
+    bench_total_drop = base_draws.total.mean - bench_draws.total.mean
+    star_margin_drop = base_draws.margin.mean - star_draws.margin.mean
+    bench_margin_drop = base_draws.margin.mean - bench_draws.margin.mean
+    assert star_total_drop > bench_total_drop + 1.0
+    assert star_margin_drop > bench_margin_drop + 1.0
+
+
+def test_long_term_absence_does_not_take_the_full_creator_penalty() -> None:
+    """A creator missing from most of the sample is already out of the team rating."""
+    matchup = _matchup(pace=PaceBlock(expected_pace=100.0))
+    played = prepare_game(matchup, _rotation(_sample_rotation(star_games=20), out=None))
+    recent = prepare_game(matchup, _rotation(_sample_rotation(star_games=20), out=1))
+    long_term = prepare_game(matchup, _rotation(_sample_rotation(star_games=2), out=1))
+    full_drop = played.home.ortg - recent.home.ortg
+    damped = played.home.ortg - long_term.home.ortg
+    assert full_drop >= 1.5
+    assert damped < 0.5
+    assert full_drop > damped + 1.0
+
+
+def _creator_rotation() -> list[dict[str, object]]:
+    rows = [
+        _box(1, 36, PRIOR, fga=40, assists=12, points=28),
+        _box(2, 14, PRIOR, fga=3, assists=1, points=4),
+    ]
+    rows.extend(
+        _box(player_id, 24, PRIOR, fga=8, assists=2, points=10) for player_id in range(3, 9)
+    )
+    return rows
+
+
+def _sample_rotation(*, star_games: int) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for game in range(star_games):
+        rows.append(
+            _box(1, 36, PRIOR, fga=120, assists=10, points=30, game_id=f"star-{game}")
+        )
+    for player_id in range(2, 8):
+        for game in range(20):
+            rows.append(
+                _box(
+                    player_id,
+                    28,
+                    PRIOR,
+                    fga=6,
+                    assists=2,
+                    points=8,
+                    game_id=f"role-{player_id}-{game}",
+                )
+            )
+    return rows
+
+
+def _rotation(rows: list[dict[str, object]], *, out: int | None) -> pl.DataFrame:
+    injuries = None
+    if out is not None:
+        injuries = pl.DataFrame(
+            [{"team_id": HOME, "player_id": out, "game_date": TIP, "status": "Out"}]
+        )
+    return build_player_priors(
+        pl.DataFrame(rows),
+        season=SEASON,
+        target_date=TIP,
+        team_ids=(HOME, AWAY),
+        injuries=injuries,
+    )
+
+
+def _projected(params: GameParameters) -> tuple[float, float, float]:
+    home = params.pace_mu * params.home.ortg / 100.0
+    away = params.pace_mu * params.away.ortg / 100.0
+    return home, home + away, home - away
+
+
 def test_margin_distribution_requires_a_complementary_spread() -> None:
     quantiles = QuantileSet(q=[0.5], value=[4.0])
     MarginDistribution(
@@ -577,6 +683,7 @@ def _box(
     team_id: int = HOME,
     fga: float = 10.0,
     points: float = 10,
+    assists: float = 3,
     season: str = SEASON,
     season_type: str = "Regular Season",
     game_id: str = "0022400100",
@@ -592,7 +699,7 @@ def _box(
         "minutes": minutes,
         "points": points,
         "rebounds": 5,
-        "assists": 3,
+        "assists": assists,
         "fg3m": 1,
         "fouls": 2,
         "fga": fga,

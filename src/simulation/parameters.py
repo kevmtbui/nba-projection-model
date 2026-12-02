@@ -35,6 +35,7 @@ from src.simulation.config import (
     PPP_MAX,
     PPP_MIN,
     RATING_PRIOR_GAMES,
+    CREATOR_SCRATCH_ORTG_MAX,
     CUP_ORTG_DROP,
     CUP_PACE_DROP,
     HCA_MAX_PER_100,
@@ -137,6 +138,10 @@ def prepare_game(
         home_ortg -= CUP_ORTG_DROP
         away_ortg -= CUP_ORTG_DROP
         pace_mu = float(min(max(pace_mu - CUP_PACE_DROP, PACE_MIN), PACE_MAX))
+    # A scratched primary creator is already off the rotation. Softmax usage
+    # does not move team points, so take the bounded penalty off this ORtg.
+    home_ortg -= _scratch_ortg(rotation, matchup.home_team_id)
+    away_ortg -= _scratch_ortg(rotation, matchup.away_team_id)
     names, array = _player_array(rotation, matchup.home_team_id, matchup.away_team_id)
     prepared = GameParameters(
         game_id=matchup.game_id,
@@ -516,6 +521,20 @@ def _ts_factor(row: dict[str, object]) -> float:
     if not math.isfinite(factor) or factor <= 0.0:
         return 1.0
     return factor
+
+
+def _scratch_ortg(rotation: pl.DataFrame, team_id: int) -> float:
+    """ORtg points already computed for a scratched creator on ``team_id``."""
+    if rotation.is_empty() or "scratch_ortg" not in rotation.columns:
+        return 0.0
+    side = rotation.filter(pl.col("team_id") == team_id)
+    if side.is_empty():
+        return 0.0
+    value = side.get_column("scratch_ortg").max()
+    number = _finite(value)
+    if number is None or number <= 0.0:
+        return 0.0
+    return min(number, CREATOR_SCRATCH_ORTG_MAX)
 
 
 def _replace_ortg(side: SideParameters, ortg: float) -> SideParameters:

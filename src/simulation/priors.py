@@ -48,6 +48,11 @@ from src.simulation.config import (
     ROTATION_LIMIT,
     STARTER_SHARE,
     TS_FACTOR_FLOOR,
+    CREATOR_AST_PER_MIN_HI,
+    CREATOR_AST_PER_MIN_LO,
+    CREATOR_SCRATCH_ORTG_MAX,
+    CREATOR_USAGE_HI,
+    CREATOR_USAGE_LO,
     USAGE_CAP,
     USAGE_REDIST_TEMPERATURE,
 )
@@ -102,6 +107,10 @@ _ROTATION_SCHEMA: dict[str, pl.DataType] = {
     **_PLAYER_SCHEMA,
     "usage_base": pl.Float64,
     "ts_factor": pl.Float64,
+    # Team ORtg points to remove because a primary creator on this team is out.
+    # The same value is stored on every kept teammate so prepare_game can read it
+    # after the scratched player has left the rotation.
+    "scratch_ortg": pl.Float64,
 }
 
 _POSSESSION_SUMS = (
@@ -624,6 +633,9 @@ def _concat_players(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame:
 
 
 def _allocate_team(rows: list[dict[str, object]], limit: int) -> list[dict[str, object]]:
+    # Record the creator penalty before outs leave the table. A second pass
+    # over an already capped rotation keeps the value stamped on the teammates.
+    penalty = _creator_scratch_ortg(rows)
     active = [dict(row) for row in rows if not row.get("is_out")]
     active.sort(key=lambda row: (-float(row["minutes"]), int(row["player_id"])))
     kept = active[:limit]
@@ -640,8 +652,61 @@ def _allocate_team(rows: list[dict[str, object]], limit: int) -> list[dict[str, 
     _cap_usage(kept, USAGE_CAP)
     for row in kept:
         row["ts_factor"] = _efficiency_factor(float(row["usage_base"]), float(row["usage"]))
+        row["scratch_ortg"] = penalty
         row.pop("is_out", None)
     return kept
+
+
+def _creator_scratch_ortg(rows: list[dict[str, object]]) -> float:
+    """Bounded ORtg drop when a primary creator is ruled out.
+
+    Usage and assist rate each rise smoothly from their floor to their
+    ceiling. Either one can reach the full penalty: a high-usage scorer or
+    a high-assist playmaker. The player's share of the team game sample
+    damps a long-term absence whose missing production is already in the
+    season rating. A rotation that was already penalized keeps that number.
+    """
+    outs = [row for row in rows if row.get("is_out")]
+    if not outs:
+        stamped = [_nonneg(row.get("scratch_ortg")) for row in rows]
+        if not stamped:
+            return 0.0
+        return min(CREATOR_SCRATCH_ORTG_MAX, max(stamped))
+    team_games = max(_nonneg(row.get("games")) for row in rows)
+    total = 0.0
+    for row in outs:
+        weight = max(
+            _smoothstep(_nonneg(row.get("usage")), CREATOR_USAGE_LO, CREATOR_USAGE_HI),
+            _smoothstep(_nonneg(row.get("ast_per_min")), CREATOR_AST_PER_MIN_LO, CREATOR_AST_PER_MIN_HI),
+        )
+        presence = _creator_presence(_nonneg(row.get("games")), team_games)
+        total += CREATOR_SCRATCH_ORTG_MAX * weight * presence
+    return min(CREATOR_SCRATCH_ORTG_MAX, max(0.0, total))
+
+
+def _creator_presence(player_games: float, team_games: float) -> float:
+    """1 when the creator played the team's whole sample, 0 when he did not appear."""
+    if team_games <= 0.0:
+        return 0.0
+    return min(1.0, max(0.0, player_games) / team_games)
+
+
+def _smoothstep(value: float, lo: float, hi: float) -> float:
+    """0 below ``lo``, 1 above ``hi``, smooth in between."""
+    if hi <= lo:
+        return 0.0
+    t = (value - lo) / (hi - lo)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _nonneg(value: object) -> float:
+    if _missing_number(value):
+        return 0.0
+    return max(0.0, float(value))  # type: ignore[arg-type]
 
 
 def _spread_usage(kept: list[dict[str, object]], lost: float) -> None:

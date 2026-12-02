@@ -154,12 +154,22 @@ class Ledger:
         method: DevigMethod | str = "multiplicative",
         aggregation: Aggregation | str = "weighted",
         closed_at: datetime | None = None,
+        as_of: datetime | None = None,
     ) -> CloseReport:
-        """Stamp ``p_close_fair`` on rows that do not have one yet."""
+        """Stamp ``p_close_fair`` on rows that do not have one yet.
+
+        ``as_of`` is the quote time. A pair whose ``commence_time`` is at or
+        before that instant is in-game, not a close, and is left unmatched.
+        A missing tip time stays eligible so a payload without one is not
+        dropped. Omit ``as_of`` to keep every pair.
+        """
         chosen = DevigMethod(method)
         combined = Aggregation(aggregation)
         stamped_at = closed_at or datetime.now(timezone.utc)
         _aware(stamped_at)
+        if as_of is not None:
+            _aware(as_of)
+            closing_pairs = [pair for pair in closing_pairs if _quoted_before_tip(pair, as_of)]
         prices = _closing_prices(closing_pairs, chosen, combined)
         rows = self.records(target_date)
         stamped = 0
@@ -312,6 +322,7 @@ def stamp_closing(
     method: DevigMethod | str = "multiplicative",
     aggregation: Aggregation | str = "weighted",
     closed_at: datetime | None = None,
+    as_of: datetime | None = None,
     root: Path | None = None,
 ) -> CloseReport:
     """Stamp closing sharp probabilities. See ``Ledger.stamp_closing``."""
@@ -321,6 +332,7 @@ def stamp_closing(
         method=method,
         aggregation=aggregation,
         closed_at=closed_at,
+        as_of=as_of,
     )
 
 
@@ -341,9 +353,9 @@ def summarize(rows: Sequence[BetRecord], target_date: date | None) -> LedgerRepo
     settled = [row for row in rows if row.result is not None and row.pnl is not None]
     staked = float(sum(row.stake_amount for row in settled))
     pnl = float(sum(row.pnl or 0.0 for row in settled))
-    closed = [row for row in rows if row.clv_prob is not None and row.clv_ev is not None]
-    mean_clv = None if not closed else float(sum(row.clv_prob or 0.0 for row in closed) / len(closed))
-    mean_clv_ev = None if not closed else float(sum(row.clv_ev or 0.0 for row in closed) / len(closed))
+    closed = [pair for row in rows if (pair := _clv_pair(row)) is not None]
+    mean_clv = None if not closed else float(sum(pair[0] for pair in closed) / len(closed))
+    mean_clv_ev = None if not closed else float(sum(pair[1] for pair in closed) / len(closed))
     wins = sum(row.result is Grade.win for row in settled)
     pushes = sum(row.result is Grade.push for row in settled)
     losses = sum(row.result is Grade.loss for row in settled)
@@ -482,6 +494,39 @@ def _pair_key(pair: MarketPair) -> tuple[str, MarketKey, float | None, str | Non
     return (pair.game_id or "", pair.market, pair.line, _subject_key(pair.subject))
 
 
+def _quoted_before_tip(pair: MarketPair, as_of: datetime) -> bool:
+    """True when the quote was taken strictly before tip.
+
+    A pair with no ``commence_time`` stays eligible. Dropping it would turn a
+    usable close into a null CLV.
+    """
+    commence = pair.commence_time
+    if commence is None:
+        return True
+    if commence.tzinfo is None or commence.utcoffset() is None:
+        commence = commence.replace(tzinfo=timezone.utc)
+    return as_of < commence
+
+
+def _clv_pair(row: BetRecord) -> tuple[float, float] | None:
+    """Finite ``(clv_prob, clv_ev)``. A close with a null CLV column is recomputed."""
+    if (
+        row.clv_prob is not None
+        and row.clv_ev is not None
+        and math.isfinite(row.clv_prob)
+        and math.isfinite(row.clv_ev)
+    ):
+        return float(row.clv_prob), float(row.clv_ev)
+    if row.p_close_fair is None or not math.isfinite(row.p_close_fair):
+        return None
+    if not math.isfinite(row.decimal_odds) or row.decimal_odds <= 1.0:
+        return None
+    clv_prob, clv_ev, _sharp = closing_value(row.p_close_fair, row.p_open_fair, row.decimal_odds)
+    if not math.isfinite(clv_prob) or not math.isfinite(clv_ev):
+        return None
+    return clv_prob, clv_ev
+
+
 def _fair_for(
     row: BetRecord,
     prices: Sequence[tuple[tuple[str, MarketKey, float | None, str | None], list[float]]],
@@ -494,14 +539,23 @@ def _fair_for(
     subject = _subject_key(row.subject)
     index = 0 if row.side in {Side.home, Side.over} else 1
     for (game_id, market, line, pair_subject), fair in prices:
-        if game_id != row.game_id or market is not row.market or pair_subject != subject:
+        if not _same_game(game_id, row.game_id) or market is not row.market or pair_subject != subject:
             continue
         if not _same_line(line, home_line):
             continue
-        if index >= len(fair):
+        if index >= len(fair) or not math.isfinite(fair[index]):
             return None
         return float(fair[index])
     return None
+
+
+def _same_game(left: str, right: str) -> bool:
+    """Numeric game ids match after the 10-digit pad. Other ids match exactly."""
+    a = left.strip()
+    b = right.strip()
+    if a.isdigit() and b.isdigit():
+        return a.zfill(10) == b.zfill(10)
+    return a == b
 
 
 def _with_close(

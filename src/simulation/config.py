@@ -105,6 +105,19 @@ STARTER_SHARE = 0.5
 # values flatten the split so one star does not absorb the whole vacancy.
 USAGE_CAP = 0.36
 USAGE_REDIST_TEMPERATURE = 0.45
+# Softmax redistribution gives a scratched creator's possessions to the rest
+# of the rotation at nearly the same efficiency, so team ORtg barely moves.
+# The penalty below is subtracted from that side's offensive rating. It rises
+# smoothly from 0 at the usage and assist floors to CREATOR_SCRATCH_ORTG_MAX
+# for a top-usage or high-assist creator who has actually been in the team
+# sample. A player who appeared in only a small share of that sample is
+# damped, because the season rating already excludes a long-term absence.
+# CREATOR_SCRATCH_ORTG_MAX is the calibration knob for settled late scratches.
+CREATOR_SCRATCH_ORTG_MAX = 2.5
+CREATOR_USAGE_LO = 0.16
+CREATOR_USAGE_HI = 0.24
+CREATOR_AST_PER_MIN_LO = 0.12
+CREATOR_AST_PER_MIN_HI = 0.20
 # League true shooting. Usage above a player's baseline decays TS% with the
 # roster slope, and that decay scales only the point weight.
 LEAGUE_TS = 0.575

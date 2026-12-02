@@ -10,11 +10,11 @@ from pathlib import Path
 import httpx
 
 from src.config import REPORTS_DIR
-from src.markets import load_snapshot, normalize
+from src.markets import load_snapshot
 from src.pipeline.boxscore import format_player_box_scores
 from src.pipeline.discord import extra_picks_webhook, post_picks, post_pretip_alert, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
-from src.pipeline.runner import pretip_check, run_slate
+from src.pipeline.runner import close_slate, prepare_closing_pairs, pretip_check, run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
 from src.simulation.config import N_SIMS
 from src.sizing.schema import BetSlip
@@ -159,11 +159,13 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
         return 0
 
     if args.command == "close":
+        snapshot = load_snapshot(args.snapshot)
         report = stamp_closing(
             args.date,
-            normalize(load_snapshot(args.snapshot)),
+            prepare_closing_pairs(snapshot, close_slate(args.date, lake)),
             method=args.method,
             aggregation=args.aggregation,
+            as_of=snapshot.fetched_at,
             root=args.ledger,
         )
         _print_close(report)

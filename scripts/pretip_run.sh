@@ -1,5 +1,7 @@
 #!/bin/bash
 # 4:50 PM America/New_York. Injury delta first, then the closing stamp.
+# `close` maps Odds API events onto NBA game ids and ignores quotes at or
+# after tip. The late job stamps any ticket this pass leaves open.
 # launchd fires this as com.nba.pretip. The Mac clock should be Eastern:
 # StartCalendarInterval uses the system timezone, not TZ.
 cd "$HOME/VSCODE/nba-projection-model" || exit 1
