@@ -4,6 +4,14 @@ from __future__ import annotations
 
 # Keep a row when EV is strictly above this stake-fraction.
 EV_THRESHOLD = 0.0
+# Away moneylines were the leak in the settled h2h ledger: mid-dogs and
+# longshots were systematically over-projected. Home moneylines and totals
+# keep the EV-only gate. Both away thresholds must clear.
+AWAY_H2H_MIN_EDGE = 0.045
+AWAY_H2H_MAX_DECIMAL_ODDS = 3.25
+# A quote at or inside this many minutes of tip is treated as in-play.
+# Pre-game projections must not price a live board.
+PRETIP_BUFFER_MINUTES = 2
 # Base weight on the sharp fair log-odds. The model keeps the rest (0.30)
 # until |logit(p_model) - logit(p_fair)| is large, which damps the model
 # further. 0 leaves the raw simulation probability in place. A +290

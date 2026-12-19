@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping, Sequence
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 
 from src.markets.config import (
     AGGREGATION,
+    AWAY_H2H_MAX_DECIMAL_ODDS,
+    AWAY_H2H_MIN_EDGE,
     DEVIG_METHOD,
     EV_THRESHOLD,
     LINE_ATOL,
     LOGIT_DAMP_SPAN,
     MARKET_BLEND,
+    PRETIP_BUFFER_MINUTES,
     SHARP_WEIGHTS,
     STAT_BY_MARKET,
 )
@@ -167,6 +170,10 @@ def filter_edges(
     books: Collection[str] | None = None,
     target_date: date | None = None,
     market_blend: float = MARKET_BLEND,
+    now: datetime | None = None,
+    pretip_buffer_minutes: float = PRETIP_BUFFER_MINUTES,
+    away_h2h_min_edge: float = AWAY_H2H_MIN_EDGE,
+    away_h2h_max_decimal_odds: float = AWAY_H2H_MAX_DECIMAL_ODDS,
 ) -> EdgeBook:
     """Keep offers with EV strictly above ``threshold``.
 
@@ -175,6 +182,13 @@ def filter_edges(
     limits the offers that are returned, so an offshore sharp price can set
     ``p_fair`` without being emitted. ``market_blend`` shrinks the model
     win probability toward that fair price before EV is computed.
+
+    Away moneylines also need ``edge >= away_h2h_min_edge`` and
+    ``decimal_odds <= away_h2h_max_decimal_odds``. Home moneylines and totals
+    keep the EV threshold only. When ``now`` is set, a pair whose
+    ``commence_time`` is at or before ``now + pretip_buffer_minutes`` is
+    dropped, including games already in progress. A missing tip time stays
+    eligible so a payload without one is not discarded.
     """
     chosen = DevigMethod(method)
     sims, slate_date = _simulations(simulations)
@@ -184,7 +198,10 @@ def filter_edges(
     allowed = None if books is None else {book.casefold() for book in books}
     edges: list[Edge] = []
     groups: dict[tuple[str, MarketKey, float | None, str | None], list[MarketPair]] = {}
+    cutoff = None if now is None else _aware_utc(now) + timedelta(minutes=float(pretip_buffer_minutes))
     for pair in pairs:
+        if cutoff is not None and not _quoted_before_cutoff(pair, cutoff):
+            continue
         groups.setdefault(_market_key(pair), []).append(pair)
     for grouped in groups.values():
         edges.extend(
@@ -198,6 +215,8 @@ def filter_edges(
                 threshold,
                 allowed,
                 market_blend,
+                away_h2h_min_edge,
+                away_h2h_max_decimal_odds,
             )
         )
     return EdgeBook(target_date=target_date, edges=edges, threshold=threshold, method=chosen)
@@ -302,6 +321,8 @@ def _price_group(
     threshold: float,
     allowed: set[str] | None,
     market_blend: float,
+    away_h2h_min_edge: float,
+    away_h2h_max_decimal_odds: float,
 ) -> list[Edge]:
     unique: dict[str, MarketPair] = {}
     for pair in grouped:
@@ -349,6 +370,15 @@ def _price_group(
             ev = expected_value(p_win, p_loss, outcome.decimal)
             if edge is None or not math.isfinite(ev) or ev <= threshold:
                 continue
+            if not _away_h2h_clears(
+                outcome.market,
+                outcome.side,
+                edge,
+                outcome.decimal,
+                away_h2h_min_edge,
+                away_h2h_max_decimal_odds,
+            ):
+                continue
             edges.append(
                 Edge(
                     game_id=game_id,
@@ -385,6 +415,40 @@ def _consensus_weights(
     if any(float(active.get(book.book, 0.0)) > 0.0 for book in fair_books):
         return weights
     return {book.book: 1.0 for book in fair_books}
+
+
+def _away_h2h_clears(
+    market: MarketKey,
+    side: Side,
+    edge: float,
+    decimal_odds: float,
+    min_edge: float,
+    max_decimal_odds: float,
+) -> bool:
+    """Home moneylines and every non-h2h market skip the away-dog floors."""
+    if market is not MarketKey.h2h or side is not Side.away:
+        return True
+    if decimal_odds > max_decimal_odds + 1e-12:
+        return False
+    return edge + 1e-12 >= min_edge
+
+
+def _quoted_before_cutoff(pair: MarketPair, cutoff: datetime) -> bool:
+    """True when tip is still after the pre-tip cutoff.
+
+    A pair with no ``commence_time`` stays eligible. Dropping it would hide a
+    usable pre-game board that simply omitted the clock.
+    """
+    commence = pair.commence_time
+    if commence is None:
+        return True
+    return _aware_utc(commence) > cutoff
+
+
+def _aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _moneyline(margin: MarginDistribution, side: Side) -> OutcomeProbability:
