@@ -176,8 +176,8 @@ def test_projection_frame_percentiles_follow_each_player_column() -> None:
 def test_home_court_baseline_and_cup_total() -> None:
     filled = ensure_home_court(_matchup())
     params = prepare_game(filled)
-    assert params.edge_per_100 == pytest.approx(2.0)
-    assert params.home.ortg - params.away.ortg == pytest.approx(2.0)
+    assert params.edge_per_100 == pytest.approx(3.0)
+    assert params.home.ortg - params.away.ortg == pytest.approx(3.0)
 
     base = prepare_game(_matchup(pace=PaceBlock(expected_pace=100.0)))
     cup = prepare_game(

@@ -437,20 +437,20 @@ def test_short_sample_hats_shrink_toward_the_league_mean() -> None:
 
 
 def test_home_court_prior_fills_a_missing_sample_and_stays_in_band() -> None:
-    assert home_court_points() == pytest.approx(2.0)
+    assert home_court_points() == pytest.approx(3.0)
     filled = ensure_home_court(_matchup())
-    assert filled.context.hca_pts_per_100 == pytest.approx(2.0)
+    assert filled.context.hca_pts_per_100 == pytest.approx(3.0)
     params = prepare_game(filled)
-    assert params.edge_per_100 == pytest.approx(2.0)
-    assert params.home.ortg == pytest.approx(LEAGUE_ORTG + 1.0)
-    assert params.away.ortg == pytest.approx(LEAGUE_ORTG - 1.0)
+    assert params.edge_per_100 == pytest.approx(3.0)
+    assert params.home.ortg == pytest.approx(LEAGUE_ORTG + 1.5)
+    assert params.away.ortg == pytest.approx(LEAGUE_ORTG - 1.5)
 
     low = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=0.4)))
     high = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=9.0)))
-    kept = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=2.2)))
-    assert low.context.hca_pts_per_100 == pytest.approx(1.5)
-    assert high.context.hca_pts_per_100 == pytest.approx(2.5)
-    assert kept.context.hca_pts_per_100 == pytest.approx(2.2)
+    kept = ensure_home_court(_matchup(context=ContextBlock(hca_pts_per_100=3.2)))
+    assert low.context.hca_pts_per_100 == pytest.approx(2.5)
+    assert high.context.hca_pts_per_100 == pytest.approx(3.5)
+    assert kept.context.hca_pts_per_100 == pytest.approx(3.2)
 
 
 def test_cup_game_drops_the_total_by_about_eight_points() -> None:

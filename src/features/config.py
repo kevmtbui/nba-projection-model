@@ -27,10 +27,12 @@ ALTITUDE_FT = 4000.0
 HCA_PRIOR_STRENGTH = 20
 # Baseline home court, points per 100. A thin or broken possession sample is
 # pulled toward this number and then clamped, so rest and travel can still
-# move the margin without a 4–6 point home floor.
-HCA_BASELINE_PER_100 = 2.0
-HCA_MIN_PER_100 = 1.5
-HCA_MAX_PER_100 = 2.5
+# move the margin without a 4–6 point home floor. Raised from 2.0 to 3.0
+# after settled h2h tickets showed away dogs over-projected; the extra
+# point is split across home and away ORtg so the game total stays put.
+HCA_BASELINE_PER_100 = 3.0
+HCA_MIN_PER_100 = 2.5
+HCA_MAX_PER_100 = 3.5
 REST_DAYS_CAP = 7
 
 USAGE_REDIST_GAMMA = 1.3

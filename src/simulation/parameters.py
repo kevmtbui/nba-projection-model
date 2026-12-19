@@ -211,12 +211,14 @@ def structural_ppp(
 
 
 def ensure_home_court(matchup: MatchupVector) -> MatchupVector:
-    """Keep home court on a ``+2.0`` baseline, inside ``[+1.5, +2.5]``.
+    """Keep home court on a ``+3.0`` baseline, inside ``[+2.5, +3.5]``.
 
-    A missing sample becomes ``+2.0`` points per 100. A computed edge outside
-    ``[+1.5, +2.5]`` is pulled onto that band so a thin possession history
+    A missing sample becomes ``+3.0`` points per 100. A computed edge outside
+    ``[+2.5, +3.5]`` is pulled onto that band so a thin possession history
     cannot print a 4–6 point home edge. Rest, travel, and crew adjustments
-    are applied later and are not part of this clamp.
+    are applied later and are not part of this clamp. ``prepare_game`` splits
+    the edge evenly across home and away ORtg, so the extra home point does
+    not move the projected total.
     """
     raw = _finite(matchup.context.hca_pts_per_100)
     if raw is None:

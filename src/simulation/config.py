@@ -146,7 +146,7 @@ SECONDARY_POINT_SHARE_CAP = 0.26
 ROTATION_FLOOR_RANK_START = 5
 ROTATION_FLOOR_RANK_END = 9
 ROTATION_MINUTE_FLOOR = 0.20
-# Home court is +2.0 points per 100, clamped to [1.5, 2.5]. The names are
+# Home court is +3.0 points per 100, clamped to [2.5, 3.5]. The names are
 # imported above so existing callers can keep reading them from this module.
 assert HCA_MIN_PER_100 <= HCA_PRIOR_PER_100 <= HCA_MAX_PER_100
 # NBA Cup / knockout games play like a half-court series: each offense loses

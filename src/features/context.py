@@ -188,7 +188,7 @@ def _elevation_delta(origin: Arena | None, dest: Arena | None) -> float | None:
 
 
 def clamp_hca(value: float) -> float:
-    """Hold a home-court edge on the ``[+1.5, +2.5]`` band."""
+    """Hold a home-court edge on the ``[+2.5, +3.5]`` band."""
     return min(max(float(value), HCA_MIN_PER_100), HCA_MAX_PER_100)
 
 
@@ -197,9 +197,9 @@ def _shrunk_hca(
     possessions: pl.DataFrame | pl.LazyFrame,
     target_date: date,
 ) -> tuple[float | None, dict[int, float]]:
-    """Shrink each team's home edge toward ``+2.0``, then clamp to ``[+1.5, +2.5]``.
+    """Shrink each team's home edge toward ``+3.0``, then clamp to ``[+2.5, +3.5]``.
 
-    ``(n * team edge + k * 2.0) / (n + k)``. A team with no home games gets the
+    ``(n * team edge + k * 3.0) / (n + k)``. A team with no home games gets the
     baseline. An empty possession history returns ``None`` so the simulation
     can fill the same baseline later.
     """

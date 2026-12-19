@@ -119,7 +119,7 @@ def test_hca_shrinks_team_edge_toward_the_league() -> None:
         ]
     )
     rows = {row["game_id"]: row for row in matchup_context(games, possessions, matchups, target_date=TIP).iter_rows(named=True)}
-    # One Lakers home game at +20 per 100, shrunk toward the +2.0 baseline, then clamped.
+    # One Lakers home game at +20 per 100, shrunk toward the +3.0 baseline, then clamped.
     raw = (20.0 + HCA_PRIOR_STRENGTH * HCA_BASELINE_PER_100) / (1 + HCA_PRIOR_STRENGTH)
     assert rows["slate"]["hca_pts_per_100"] == pytest.approx(
         min(max(raw, HCA_MIN_PER_100), HCA_MAX_PER_100)

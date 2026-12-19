@@ -871,7 +871,7 @@ def blend_team_form(matchup: MatchupVector, boxscores: pl.DataFrame) -> MatchupV
     Opening night, and a slate season with no made field goals yet, keeps the
     matchup the feature pass already built. Hats move with raw eFG so the
     opponent adjustment stays in the level. Home court is already on the
-    ``+2.0`` band when the engine called ``ensure_home_court`` first.
+    ``+3.0`` band when the engine called ``ensure_home_court`` first.
     """
     if boxscores.is_empty() or "fga" not in boxscores.columns or "fgm" not in boxscores.columns:
         return matchup
