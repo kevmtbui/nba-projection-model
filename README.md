@@ -52,7 +52,7 @@ Local storage is created on first use under `data/` (gitignored). Paths are `src
 
 ## Daily Pipeline & CLI (`src.pipeline.cli`)
 
-`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` refreshes the official injury report, then calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. Stakes are copied onto the ledger and not resized.
+`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` refreshes the official injury report, then calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. A live run drops any market whose `commence_time` is inside two minutes of tip, including games already underway. Open ledger stake is summed by `(date, game_id, market, side)` before a later run sizes the same selection again. Stakes are copied onto the ledger and not resized.
 
 ### Ingestion
 
@@ -115,7 +115,7 @@ python -m src.pipeline.cli report --date 2024-11-20
 
 ### Daily automation
 
-`scripts/afternoon_run.sh` and `scripts/morning_grade.sh` `cd` to `$HOME/VSCODE/nba-projection-model` and activate `.venv`. Export the keys in the shell. Do not commit live values.
+`scripts/afternoon_run.sh` and `scripts/morning_grade.sh` `cd` to the repo that contains them and activate `.venv`. Export the keys in the shell. Do not commit live values.
 
 ```bash
 export ODDS_API_KEY=your_odds_api_key
@@ -186,7 +186,7 @@ When `DISCORD_PICKS_WEBHOOK_URL` is set, `run --discord` also posts a public pic
 
 `report` with no date sums every partition: tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
-The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op.
+The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Open exposure for a later run is coarser: `(target_date, game_id, market, side)`, so a total whose line moved still counts as the same position. The later ticket stakes only `max(0, new_target_stake - existing_open_stake)`, and the day's open stake plus the new tickets stay inside `max_slate_pct`.
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`.
 
@@ -201,6 +201,9 @@ Edit the module defaults, or pass the same fields into the function for one call
 | `DEVIG_METHOD` | `multiplicative` | `multiplicative`, `additive`, `power`, or `shin`. |
 | `AGGREGATION` | `weighted` | `weighted`, `median`, or `trimmed_mean`. |
 | `EV_THRESHOLD` | `0.0` | `filter_edges(..., threshold=)` keeps rows with EV strictly above this. |
+| `AWAY_H2H_MIN_EDGE` | `0.045` | Away moneylines also need edge at least this large. Home h2h and totals keep `EV_THRESHOLD` only. |
+| `AWAY_H2H_MAX_DECIMAL_ODDS` | `3.25` | Away moneylines longer than this price are dropped. |
+| `PRETIP_BUFFER_MINUTES` | `2` | A live run drops a market whose `commence_time` is at or before now plus this many minutes. |
 | `SHARP_WEIGHTS` | pinnacle 0.45, circa 0.25, bookmaker 0.20, betcris 0.10 | Renormalized over the sharp books present. |
 | `ONTARIO_BOOKS` | fanduel, draftkings, betmgm, bet365, pointsbetus, thescorebet, caesars, northstarbets | Retail books `run` is allowed to bet. Sharp books stay in the consensus. |
 
@@ -226,6 +229,8 @@ Odds conversion and edge pricing:
 - `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
 - American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
 - `filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced.
+- Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`. Home moneylines and totals do not use those two floors.
+- When `now` is set, `filter_edges` drops a pair whose `commence_time` is at or before `now + PRETIP_BUFFER_MINUTES`. A live `run_slate` sets `now` from the wall clock, including a late-scratch rerun.
 - `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned.
 
 ### `src/simulation/config.py`
@@ -234,6 +239,7 @@ Odds conversion and edge pricing:
 - `simulate_slate(..., n_sims=10_000, seed=0)` and `run --n-sims` / `--seed` use that count. Each slate game is drawn with `seed + int(game_id)`.
 - `summarize` keeps the distribution and drops the raw draws.
 - Pace is clipped to 88-112. With no finite factors, pace is 100 and both offensive ratings are 110.
+- Home court is `+3.0` points per 100, clamped to `[2.5, 3.5]`. The edge is split evenly across home and away ORtg, so a one-point lift in the baseline does not move the projected total.
 - Null rates shrink to the league prior. `n = 0` returns the prior. A missing injury or officials file leaves the usage adjustment at 0 and the crew adjustment at 0. An empty rotation returns `players = []`.
 
 `simulate_matchup(matchup, *, lake, target_date, injuries=None, n_sims=10_000, seed=0)` returns one `GameSimulation`. `simulate_slate(slate, *, lake, injuries=None, n_sims=10_000, seed=0)` returns a `SlateSimulation` keyed by 10-digit game id.
@@ -316,7 +322,7 @@ src/
                     distributions, engine
   markets/          config, schema, odds, devig, ev
   sizing/           config, schema, kelly, portfolio
-  pipeline/         schema, grade, ledger, runner, cli, discord, boxscore, charts
+  pipeline/         schema, grade, ledger, exposure, runner, cli, discord, boxscore, charts
 tests/
   test_schemas.py
   test_ingestion_core.py
@@ -351,6 +357,7 @@ tests/
   test_pipeline_discord.py
   test_pipeline_live_slate.py
   test_pipeline_projections.py
+  test_calibration_safety.py
 ```
 
 ### Technical guarantees
