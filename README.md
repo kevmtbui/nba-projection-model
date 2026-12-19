@@ -52,7 +52,7 @@ Local storage is created on first use under `data/` (gitignored). Paths are `src
 
 ## Daily Pipeline & CLI (`src.pipeline.cli`)
 
-`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` refreshes the official injury report, then calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. A live run drops any market whose `commence_time` is inside two minutes of tip, including games already underway. Open ledger stake is summed by `(date, game_id, market, side)` before a later run sizes the same selection again. Stakes are copied onto the ledger and not resized.
+`python -m src.pipeline.cli` has `run`, `close`, `grade`, and `report`. `run` refreshes the official injury report, then calls `build_matchup_vectors`, `simulate_slate`, `normalize`, `filter_edges(..., books=ONTARIO_BOOKS)`, and `size_book`. Every run drops any market whose `commence_time` is missing or inside two minutes of tip, including games already underway. Pass `--allow-stale-clock` to replay a historical board with no cutoff. Open ledger stake is summed by `(date, game_id, market, side, subject)` before a later run sizes the same selection again. Stakes are copied onto the ledger and not resized.
 
 ### Ingestion
 
@@ -99,14 +99,14 @@ python -m src.pipeline.cli report --date 2024-11-20 --discord
 
 ### Offline testing & CLI flag reference
 
-Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. `--offline` remains deterministic (`injuries=None`) unless `--injuries` is explicitly passed. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
+Offline `run` reads `tests/fixtures/odds/slate.json` and does not construct `OddsClient`. `--offline` remains deterministic (`injuries=None`) unless `--injuries` is explicitly passed. The fixture tip is still subject to the pre-tip cutoff, so a historical replay needs `--allow-stale-clock`. Point `--snapshot` at another local payload to use that file instead. `--record` appends the slip. `--n-sims` and `--seed` override the draw count and seed for that command.
 
 ```bash
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --n-sims 2000 --seed 0 --record
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --show-players
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --charts
-python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --show-players --charts
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --allow-stale-clock
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --allow-stale-clock --n-sims 2000 --seed 0 --record
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --allow-stale-clock --show-players
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --allow-stale-clock --charts
+python -m src.pipeline.cli run --date 2024-11-20 --bankroll 10000 --offline --allow-stale-clock --show-players --charts
 python -m src.pipeline.cli close --date 2024-11-20 --snapshot tests/fixtures/odds/slate.json
 python -m src.pipeline.cli grade --date 2024-11-20
 python -m src.pipeline.cli report
@@ -155,6 +155,7 @@ python -m src.pipeline.cli close --date YYYY-MM-DD --snapshot /path/to/close.jso
 | `--injuries` | `run` | Use this injury parquet and skip the PDF fetch. Works with `--offline`. |
 | `--no-injuries` | `run` | Do not fetch or apply an injury report. Every prior player stays active. |
 | `--offline` | `run` | Reads the local odds fixture and does not open a Discord socket. Injuries stay unset (`injuries=None`) unless `--injuries` is passed. |
+| `--allow-stale-clock` | `run`, `pretip-check` | Replays a historical board with no pre-tip cutoff. |
 | `--n-sims`, `--seed` | `run` | Override the draw count and seed for that command. |
 | `--date` | `run`, `close`, `grade`; optional on `report` | Slate date. `report` with no date sums every partition. |
 | `--bankroll` | `run` | Dollar bankroll used to size the slip. |
@@ -186,7 +187,7 @@ When `DISCORD_PICKS_WEBHOOK_URL` is set, `run --discord` also posts a public pic
 
 `report` with no date sums every partition: tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
-The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Open exposure for a later run is coarser: `(target_date, game_id, market, side)`, so a total whose line moved still counts as the same position. The later ticket stakes only `max(0, new_target_stake - existing_open_stake)`, and the day's open stake plus the new tickets stay inside `max_slate_pct`.
+The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Open exposure for a later run is coarser: `(target_date, game_id, market, side, subject)`, so a total whose line moved still counts as the same position, while distinct team-total or player subjects do not collide. The later ticket stakes only `max(0, new_target_stake - existing_open_stake)`, dust below `min_bet_pct` is dropped, and a recorded line-tick increment is tagged `is_delta`. The day's open stake plus the new tickets stay inside `max_slate_pct`.
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`.
 
@@ -203,8 +204,8 @@ Edit the module defaults, or pass the same fields into the function for one call
 | `EV_THRESHOLD` | `0.0` | `filter_edges(..., threshold=)` keeps rows with EV strictly above this. |
 | `AWAY_H2H_MIN_EDGE` | `0.045` | Away moneylines also need edge at least this large. Home h2h and totals keep `EV_THRESHOLD` only. |
 | `AWAY_H2H_MAX_DECIMAL_ODDS` | `3.25` | Away moneylines longer than this price are dropped. |
-| `PRETIP_BUFFER_MINUTES` | `2` | A live run drops a market whose `commence_time` is at or before now plus this many minutes. |
-| `SHARP_WEIGHTS` | pinnacle 0.45, circa 0.25, bookmaker 0.20, betcris 0.10 | Renormalized over the sharp books present. |
+| `PRETIP_BUFFER_MINUTES` | `2` | A run drops a market whose `commence_time` is missing or at or before now plus this many minutes. |
+| `SHARP_WEIGHTS` | pinnacle 0.55, lowvig 0.25, betonlineag 0.20 | Renormalized over the sharp books present. |
 | `ONTARIO_BOOKS` | fanduel, draftkings, betmgm, bet365, pointsbetus, thescorebet, caesars, northstarbets | Retail books `run` is allowed to bet. Sharp books stay in the consensus. |
 
 `close --method` and `--aggregation` take the same names.
@@ -230,7 +231,7 @@ Odds conversion and edge pricing:
 - American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
 - `filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced.
 - Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`. Home moneylines and totals do not use those two floors.
-- When `now` is set, `filter_edges` drops a pair whose `commence_time` is at or before `now + PRETIP_BUFFER_MINUTES`. A live `run_slate` sets `now` from the wall clock, including a late-scratch rerun.
+- When `now` is set, `filter_edges` drops a pair whose `commence_time` is missing or at or before `now + PRETIP_BUFFER_MINUTES`. A naive tip stamp is read as `America/New_York`. `run_slate` sets `now` from the wall clock unless `allow_stale_clock` is set, including a late-scratch rerun.
 - `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned.
 
 ### `src/simulation/config.py`
