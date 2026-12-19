@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 
-from src.config import REPORTS_DIR
+from src.config import LEDGER_DIR, REPORTS_DIR
 from src.markets import load_snapshot
 from src.pipeline.boxscore import format_player_box_scores
 from src.pipeline.discord import extra_picks_webhook, post_picks, post_pretip_alert, post_report, post_slip
@@ -107,6 +107,7 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             injuries=args.injuries,
             no_injuries=args.no_injuries,
             cup=_cup_value(args),
+            ledger=args.ledger if args.ledger is not None else LEDGER_DIR,
         )
         _print_slip(priced.slip)
         if args.show_players:
@@ -197,7 +198,7 @@ def _run_pretip(args: argparse.Namespace, lake: ParquetLake, client: httpx.Clien
         n_sims=args.n_sims,
         seed=args.seed,
         record=args.record,
-        ledger=args.ledger,
+        ledger=args.ledger if args.ledger is not None else LEDGER_DIR,
         cup=_cup_value(args),
     )
     names = ",".join(str(player_id) for player_id in result.new_outs) or "none"

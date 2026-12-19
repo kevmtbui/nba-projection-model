@@ -33,6 +33,7 @@ from src.ingestion.injuries import (
 from src.markets import ONTARIO_BOOKS, OddsClient, filter_edges, load_snapshot, normalize
 from src.markets.config import LINE_ATOL
 from src.markets.schema import EdgeBook, MarketPair, OddsSnapshot
+from src.pipeline.exposure import apply_open_exposure
 from src.pipeline.ledger import Ledger, record_slip
 from src.pipeline.schema import BetRecord
 from src.simulation import simulate_slate
@@ -79,12 +80,18 @@ def run_slate(
     injuries: _InjurySource = None,
     no_injuries: bool = False,
     cup: bool | None = None,
+    now: datetime | None = None,
+    ledger: Path | None = None,
 ) -> SlateRun:
     """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build.
 
     Live runs (``offline`` is false and ``no_injuries`` is false) refresh the
     injury parquet when ``injuries`` is omitted. Offline runs stay
     deterministic: injuries stay unset unless ``injuries`` is passed.
+
+    A live run, and any call that passes ``now``, drops markets whose tip is
+    inside the two-minute pre-tip buffer. ``ledger`` loads that date's open
+    tickets so a later line tick cannot restack the same selection.
     """
     store = lake or ParquetLake()
     injury_source = _injury_source(
@@ -112,13 +119,19 @@ def run_slate(
     )
     snapshot = _snapshot(offline=offline, snapshot_path=snapshot_path)
     pairs = normalize(snapshot, game_ids=_event_game_ids(snapshot, matchup))
+    clock = now
+    if clock is None and not offline:
+        clock = _utc_now()
     book = filter_edges(
         simulations,
         pairs,
         books=ONTARIO_BOOKS,
         target_date=target_date,
+        now=clock,
     )
     slip = size_book(book, bankroll=bankroll, config=config)
+    if ledger is not None:
+        slip = apply_open_exposure(slip, ledger=ledger)
     return SlateRun(
         slip=slip,
         edge_book=book,
@@ -273,6 +286,7 @@ def pretip_check(
     runner: Callable[..., SlateRun] = run_slate,
     persist: Callable[..., list] = record_slip,
     rotation: pl.DataFrame | None = None,
+    now: datetime | None = None,
 ) -> PretipCheck:
     """Re-fetch injuries and rerun only when a rotation player is newly Out.
 
@@ -326,6 +340,8 @@ def pretip_check(
         seed=seed,
         injuries=written,
         cup=cup,
+        now=now if now is not None else (None if offline else _utc_now()),
+        ledger=ledger,
     )
     unlocked = _unlocked_bets(priced.slip, target_date, ledger)
     inserted: list = []
@@ -663,6 +679,11 @@ def _event_game_ids(snapshot: OddsSnapshot, slate: MatchupSlate) -> dict[str, st
         if game_id is not None:
             mapped[event.id] = game_id
     return mapped
+
+
+def _utc_now() -> datetime:
+    """Wall clock used by the pre-tip cutoff. Tests freeze this helper."""
+    return datetime.now(timezone.utc)
 
 
 def _snapshot(*, offline: bool, snapshot_path: Path | None):
