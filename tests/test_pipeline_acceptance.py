@@ -183,6 +183,7 @@ def test_offline_slate_records_clv_and_settles_without_a_socket(
         slate=slate,
         n_sims=2_000,
         seed=0,
+        allow_stale_clock=True,
     )
     assert priced.slip.bets
     assert all(bet.ev < 0.15 for bet in priced.slip.bets)
@@ -337,6 +338,7 @@ def test_offline_slate_records_clv_and_settles_without_a_socket(
             "--bankroll",
             "10000",
             "--offline",
+            "--allow-stale-clock",
             "--n-sims",
             "32",
             "--lake",

@@ -82,6 +82,7 @@ def run_slate(
     cup: bool | None = None,
     now: datetime | None = None,
     ledger: Path | None = None,
+    allow_stale_clock: bool = False,
 ) -> SlateRun:
     """Price one date and size the Ontario edges. Pass ``slate`` to skip the lake build.
 
@@ -89,9 +90,11 @@ def run_slate(
     injury parquet when ``injuries`` is omitted. Offline runs stay
     deterministic: injuries stay unset unless ``injuries`` is passed.
 
-    A live run, and any call that passes ``now``, drops markets whose tip is
-    inside the two-minute pre-tip buffer. ``ledger`` loads that date's open
-    tickets so a later line tick cannot restack the same selection.
+    Every run drops markets whose tip is inside the two-minute pre-tip
+    buffer, including offline fixture runs. Pass ``now`` to pin the clock, or
+    ``allow_stale_clock=True`` to replay a historical board with no cutoff.
+    ``ledger`` loads that date's open tickets so a later line tick cannot
+    restack the same selection.
     """
     store = lake or ParquetLake()
     injury_source = _injury_source(
@@ -120,7 +123,7 @@ def run_slate(
     snapshot = _snapshot(offline=offline, snapshot_path=snapshot_path)
     pairs = normalize(snapshot, game_ids=_event_game_ids(snapshot, matchup))
     clock = now
-    if clock is None and not offline:
+    if clock is None and not allow_stale_clock:
         clock = _utc_now()
     book = filter_edges(
         simulations,
@@ -287,6 +290,7 @@ def pretip_check(
     persist: Callable[..., list] = record_slip,
     rotation: pl.DataFrame | None = None,
     now: datetime | None = None,
+    allow_stale_clock: bool = False,
 ) -> PretipCheck:
     """Re-fetch injuries and rerun only when a rotation player is newly Out.
 
@@ -340,8 +344,9 @@ def pretip_check(
         seed=seed,
         injuries=written,
         cup=cup,
-        now=now if now is not None else (None if offline else _utc_now()),
+        now=now if now is not None else (None if allow_stale_clock else _utc_now()),
         ledger=ledger,
+        allow_stale_clock=allow_stale_clock,
     )
     unlocked = _unlocked_bets(priced.slip, target_date, ledger)
     inserted: list = []
@@ -682,7 +687,7 @@ def _event_game_ids(snapshot: OddsSnapshot, slate: MatchupSlate) -> dict[str, st
 
 
 def _utc_now() -> datetime:
-    """Wall clock used by the pre-tip cutoff. Tests freeze this helper."""
+    """Wall clock used by the pre-tip cutoff."""
     return datetime.now(timezone.utc)
 
 

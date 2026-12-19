@@ -81,6 +81,7 @@ _SCHEMA: dict[str, pl.DataType] = {
     "pnl": pl.Float64,
     "actual": pl.Float64,
     "graded_at": pl.Datetime(time_unit="us", time_zone="UTC"),
+    "is_delta": pl.Boolean,
 }
 
 _SQL_TYPES = {
@@ -114,6 +115,7 @@ _SQL_TYPES = {
     "pnl": "DOUBLE",
     "actual": "DOUBLE",
     "graded_at": "TIMESTAMPTZ",
+    "is_delta": "BOOLEAN",
 }
 
 
@@ -130,18 +132,30 @@ class Ledger:
         *,
         placed_at: datetime,
     ) -> list[BetRecord]:
-        """Insert one open row per new ticket. An unmatched edge writes nothing."""
+        """Insert one open row per new ticket. An unmatched edge writes nothing.
+
+        A later line tick on an already open ``(game_id, market, side, subject)``
+        is stored as its own graded row and tagged ``is_delta``.
+        """
         target = _require_date(slip, edge_book)
         _aware(placed_at)
         incoming = [_from_bet(slip, bet, _match_edge(bet, edge_book.edges), placed_at) for bet in slip.bets]
         existing = self.records(target)
         seen = list(existing)
+        open_positions = {
+            _position_key(prior)
+            for prior in existing
+            if prior.status in {TicketStatus.open, TicketStatus.closed} and prior.result is None
+        }
         fresh: list[BetRecord] = []
         for row in incoming:
             if _already(row, seen):
                 continue
+            if _position_key(row) in open_positions:
+                row = row.model_copy(update={"is_delta": True})
             fresh.append(row)
             seen.append(row)
+            open_positions.add(_position_key(row))
         if fresh:
             self._write(target, seen)
         return fresh
@@ -282,7 +296,7 @@ class Ledger:
             )
             return connection
         pattern = str(self.root / "**" / "*.parquet").replace("\\", "/")
-        names = ", ".join(_SQL_TYPES)
+        names = ", ".join(_ledger_columns(files))
         connection.execute(
             f"""
             CREATE VIEW ledger AS
@@ -415,7 +429,12 @@ def _from_bet(slip: BetSlip, bet: BetRecommendation, edge: Edge, placed_at: date
         p_loss=edge.p_loss,
         placed_at=placed_at,
         status=TicketStatus.open,
+        is_delta=False,
     )
+
+
+def _position_key(row: BetRecord) -> tuple[str, MarketKey, Side, str]:
+    return (row.game_id, row.market, row.side, _subject_key(row.subject) or "")
 
 
 def _already(row: BetRecord, existing: Sequence[BetRecord]) -> bool:
@@ -706,7 +725,24 @@ def _dump(row: BetRecord) -> dict[str, object]:
         "pnl": row.pnl,
         "actual": row.actual,
         "graded_at": row.graded_at,
+        "is_delta": row.is_delta,
     }
+
+
+def _ledger_columns(files: Sequence[Path]) -> list[str]:
+    """Select stored columns, and fill ``is_delta`` on partitions written before it."""
+    present: set[str] = set()
+    for path in files:
+        present.update(pl.read_parquet_schema(path))
+    selected: list[str] = []
+    for name, sql_type in _SQL_TYPES.items():
+        if name in present:
+            selected.append(name)
+        elif name == "is_delta":
+            selected.append("FALSE AS is_delta")
+        else:
+            selected.append(f"NULL::{sql_type} AS {name}")
+    return selected
 
 
 def _read_partition(path: Path, target_date: date) -> list[BetRecord]:
@@ -722,6 +758,8 @@ def _record(row: dict[str, object], target_date: date) -> BetRecord:
             value = _float_or_none(value)
         elif name in {"placed_at", "closed_at", "graded_at"}:
             value = _timestamp(value)
+        elif name == "is_delta":
+            value = False if value is None else bool(value)
         elif value is not None and name in {"subject", "close_method", "close_aggregation", "result"}:
             value = str(value)
         payload[name] = value

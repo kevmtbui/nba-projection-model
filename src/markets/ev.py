@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -51,6 +52,8 @@ from src.simulation.schema import (
     TeamTotalDistribution,
     TotalDistribution,
 )
+
+_SLATE_TZ = ZoneInfo("America/New_York")
 
 _PLAYER_MARKETS = {
     MarketKey.player_points,
@@ -187,8 +190,8 @@ def filter_edges(
     ``decimal_odds <= away_h2h_max_decimal_odds``. Home moneylines and totals
     keep the EV threshold only. When ``now`` is set, a pair whose
     ``commence_time`` is at or before ``now + pretip_buffer_minutes`` is
-    dropped, including games already in progress. A missing tip time stays
-    eligible so a payload without one is not discarded.
+    dropped, including games already in progress. A missing tip time is
+    rejected while that cutoff clock is active.
     """
     chosen = DevigMethod(method)
     sims, slate_date = _simulations(simulations)
@@ -436,13 +439,20 @@ def _away_h2h_clears(
 def _quoted_before_cutoff(pair: MarketPair, cutoff: datetime) -> bool:
     """True when tip is still after the pre-tip cutoff.
 
-    A pair with no ``commence_time`` stays eligible. Dropping it would hide a
-    usable pre-game board that simply omitted the clock.
+    A pair with no ``commence_time`` is rejected. A live board that omitted
+    the clock cannot prove the game is still pre-tip.
     """
     commence = pair.commence_time
     if commence is None:
-        return True
-    return _aware_utc(commence) > cutoff
+        return False
+    return _commence_utc(commence) > cutoff
+
+
+def _commence_utc(value: datetime) -> datetime:
+    """Odds tip times are UTC when aware. A naive stamp is Eastern slate time."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=_SLATE_TZ)
+    return value.astimezone(timezone.utc)
 
 
 def _aware_utc(value: datetime) -> datetime:

@@ -58,6 +58,7 @@ class BetRecord(BaseModel):
     p_loss: float = Field(ge=0.0, le=1.0)
     placed_at: datetime
     status: TicketStatus
+    is_delta: bool = False
     p_close_fair: float | None = None
     clv_prob: float | None = None
     clv_ev: float | None = None

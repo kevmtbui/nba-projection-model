@@ -192,6 +192,7 @@ def test_run_slate_builds_a_2026_slate_from_the_latest_priors(
         no_injuries=True,
         n_sims=24,
         seed=1,
+        allow_stale_clock=True,
     )
 
     assert set(result.slate.games) == {GAME_ID}

@@ -51,6 +51,7 @@ def test_run_slate_maps_team_names_and_prices_a_us_eu_snapshot(tmp_path: Path) -
         slate=slate,
         n_sims=200,
         seed=0,
+        allow_stale_clock=True,
     )
 
     by_event = {pair.event_id: pair.game_id for pair in priced.pairs}

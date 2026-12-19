@@ -43,6 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--record", action="store_true", help="Append the slip to the ledger")
     run.add_argument(
+        "--allow-stale-clock",
+        action="store_true",
+        help="Replay a historical board with no pre-tip cutoff",
+    )
+    run.add_argument(
         "--pretip-rerun",
         action="store_true",
         help="Rerun only when the injury report has a new Out since the afternoon snapshot",
@@ -75,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--n-sims", type=int, default=N_SIMS)
     check.add_argument("--seed", type=int, default=0)
     check.add_argument("--record", action="store_true", help="Append newly unlocked tickets")
+    check.add_argument(
+        "--allow-stale-clock",
+        action="store_true",
+        help="Replay a historical board with no pre-tip cutoff",
+    )
     check.add_argument("--show-players", action="store_true", help="Print simulated player box scores")
     _cup_args(check)
     _discord_args(check)
@@ -108,6 +118,7 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             no_injuries=args.no_injuries,
             cup=_cup_value(args),
             ledger=args.ledger if args.ledger is not None else LEDGER_DIR,
+            allow_stale_clock=args.allow_stale_clock,
         )
         _print_slip(priced.slip)
         if args.show_players:
@@ -200,6 +211,7 @@ def _run_pretip(args: argparse.Namespace, lake: ParquetLake, client: httpx.Clien
         record=args.record,
         ledger=args.ledger if args.ledger is not None else LEDGER_DIR,
         cup=_cup_value(args),
+        allow_stale_clock=getattr(args, "allow_stale_clock", False),
     )
     names = ",".join(str(player_id) for player_id in result.new_outs) or "none"
     print(f"pretip reran={str(result.reran).lower()} new_outs={names} recorded={result.recorded}")

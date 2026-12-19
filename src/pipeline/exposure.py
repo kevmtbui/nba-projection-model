@@ -1,9 +1,12 @@
 """Keep a later run from restacking a selection the ledger already holds.
 
-Open stake is summed by ``(game_id, market, side)``. The posted line is not
-part of that key, so ``Over 210.5`` and a later ``Over 211.5`` are the same
-position. A new ticket stakes only the positive Kelly delta, and the day's
-open stake plus the new tickets stay inside the slate and game caps.
+Open stake is summed by ``(game_id, market, side, subject)``. The posted line
+is not part of that key, so ``Over 210.5`` and a later ``Over 211.5`` are the
+same position. Featured ``h2h`` and ``totals`` use a blank subject, so those
+slips still match. Distinct team-total or player subjects cannot collide. A
+new ticket stakes only the positive Kelly delta, dust below ``min_bet_pct`` is
+dropped, and the day's open stake plus the new tickets stay inside the slate
+and game caps.
 """
 
 from __future__ import annotations
@@ -33,35 +36,55 @@ def apply_open_exposure(
     open_rows = [row for row in rows if row.status in _OPEN and row.result is None]
     if not open_rows:
         return slip
-    by_selection: dict[tuple[str, MarketKey, Side], float] = defaultdict(float)
+    by_selection: dict[tuple[str, MarketKey, Side, str], float] = defaultdict(float)
     by_game: dict[str, float] = defaultdict(float)
     open_total = 0.0
     for row in open_rows:
-        by_selection[_selection(row.game_id, row.market, row.side)] += row.stake_amount
+        by_selection[_selection(row.game_id, row.market, row.side, row.subject)] += row.stake_amount
         by_game[row.game_id] += row.stake_amount
         open_total += row.stake_amount
     bankroll = slip.bankroll
+    min_stake = slip.config.min_bet_pct * bankroll
     game_cap = slip.config.max_game_pct * bankroll
     slate_room = max(0.0, slip.config.max_slate_pct * bankroll - open_total)
     kept: list[BetRecommendation] = []
     for bet in slip.bets:
-        existing = by_selection[_selection(bet.game_id, bet.market, bet.side)]
+        existing = by_selection[_selection(bet.game_id, bet.market, bet.side, bet.subject)]
         delta = bet.stake_amount - existing
         game_room = max(0.0, game_cap - by_game[bet.game_id])
         stake = min(delta, game_room, bet.stake_amount)
-        if stake <= 1e-8:
+        if not _clears_floor(stake, min_stake, slip.config.min_bet_pct):
             continue
         kept.append(_resize(bet, stake, bankroll))
         by_game[bet.game_id] += stake
-    kept = _fit_slate(kept, slate_room, bankroll)
+    kept = _fit_slate(kept, slate_room, bankroll, min_stake, slip.config.min_bet_pct)
     return _rebuild(slip, kept)
 
 
-def _selection(game_id: str, market: MarketKey, side: Side) -> tuple[str, MarketKey, Side]:
+def _selection(
+    game_id: str,
+    market: MarketKey,
+    side: Side,
+    subject: str | None,
+) -> tuple[str, MarketKey, Side, str]:
     cleaned = game_id.strip()
     if cleaned.isdigit():
         cleaned = cleaned.zfill(10)
-    return (cleaned, market, side)
+    return (cleaned, market, side, _subject_key(subject))
+
+
+def _subject_key(subject: str | None) -> str:
+    if subject is None:
+        return ""
+    return subject.strip().casefold()
+
+
+def _clears_floor(stake: float, min_stake: float, min_bet_pct: float) -> bool:
+    if stake <= 1e-8:
+        return False
+    if min_bet_pct > 0.0 and stake + 1e-8 < min_stake:
+        return False
+    return True
 
 
 def _resize(bet: BetRecommendation, stake_amount: float, bankroll: float) -> BetRecommendation:
@@ -79,6 +102,8 @@ def _fit_slate(
     bets: list[BetRecommendation],
     room: float,
     bankroll: float,
+    min_stake: float,
+    min_bet_pct: float,
 ) -> list[BetRecommendation]:
     total = sum(bet.stake_amount for bet in bets)
     if total <= room + 1e-8:
@@ -89,7 +114,7 @@ def _fit_slate(
     fitted: list[BetRecommendation] = []
     for bet in bets:
         stake = bet.stake_amount * scale
-        if stake <= 1e-8:
+        if not _clears_floor(stake, min_stake, min_bet_pct):
             continue
         fitted.append(_resize(bet, stake, bankroll))
     return fitted
