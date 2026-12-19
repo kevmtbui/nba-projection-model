@@ -4,7 +4,7 @@
 # after tip. The late job stamps any ticket this pass leaves open.
 # launchd fires this as com.nba.pretip. The Mac clock should be Eastern:
 # StartCalendarInterval uses the system timezone, not TZ.
-cd "$HOME/VSCODE/nba-projection-model" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 source .venv/bin/activate
 set -a; [ -f .env ] && source .env; set +a
 

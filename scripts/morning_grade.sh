@@ -1,5 +1,5 @@
 #!/bin/bash
-cd "$HOME/VSCODE/nba-projection-model" || exit 1
+cd "$(dirname "$0")/.." || exit 1
 source .venv/bin/activate
 set -a; [ -f .env ] && source .env; set +a
 

@@ -7,4 +7,5 @@ data/
 *.duckdb.wal
 *.parquet
 .env
+.env.*
 .vscode/
