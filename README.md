@@ -210,7 +210,7 @@ Run the schedule on one machine at a time so Discord gets one set of posts.
 
 - **Private card.** One message with the bets (odds, book, dollar stake, EV, edge) and player projections for each game.
 - **Public picks card.** Stakes in units (`1u` = 1% of bankroll), no dollar amounts. Each pick shows the book price, up to two other prices, the unit size, a confidence tier, and EV. Each game shows tip time and simulated score.
-- Confidence is `High` at EV `>= 4%` or edge `>= 2.5%`, `Medium` at EV `>= 2.5%` or edge `>= 1.5%`, otherwise `Standard`.
+- Confidence follows edge: `High` at `>= 4.5%`, `Medium` at `>= 3.0%`, otherwise `Low`.
 - A late-scratch alert posts only new tickets, or selections whose EV rose by at least 3 points.
 - `grade` and `report` post to the private channel only.
 

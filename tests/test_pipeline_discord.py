@@ -340,7 +340,7 @@ def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
     assert "EV 5.00%" in text
     assert text.count("**Sim Proj:** DET 108.4 - ORL 110.1 | Total: 218.5") == 1
     assert "**Confidence:** Medium" in text
-    assert "**Confidence:** Standard" in text
+    assert "**Confidence:** Low" in text
     blob = json.dumps(embeds)
     assert "$" not in blob
     assert "10,000" not in blob
@@ -348,12 +348,12 @@ def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
     assert "0.0145" not in blob
 
 
-def test_confidence_tier_uses_ev_or_edge() -> None:
-    assert "**Confidence:** High" in _tier(0.04, 0.0)
-    assert "**Confidence:** High" in _tier(0.01, 0.025)
-    assert "**Confidence:** Medium" in _tier(0.025, 0.0)
-    assert "**Confidence:** Medium" in _tier(0.01, 0.015)
-    assert "**Confidence:** Standard" in _tier(0.024, 0.014)
+def test_confidence_tier_follows_edge_alone() -> None:
+    assert "**Confidence:** High" in _tier(0.03, 0.045)
+    assert "**Confidence:** Medium" in _tier(0.20, 0.0449)
+    assert "**Confidence:** Medium" in _tier(0.03, 0.03)
+    assert "**Confidence:** Low" in _tier(0.20, 0.0299)
+    assert "**Confidence:** Low" in _tier(0.03, 0.025)
 
 
 def test_public_picks_group_a_game_into_one_block() -> None:
@@ -1404,8 +1404,8 @@ def _member_slate() -> tuple[BetSlip, MarketPair, SlateSimulation]:
         overround=home.p_raw + away.p_raw - 1.0,
     )
     specs = (
-        (MarketKey.spreads, Side.away, 3.5, None, "fanduel", away.decimal, 0.0145, 0.05, 0.03, 0.52),
-        (MarketKey.player_points, Side.over, 27.5, "Cade Cunningham", "draftkings", 2.0, 0.01, 0.03, 0.01, 0.50),
+        (MarketKey.spreads, Side.away, 3.5, None, "fanduel", away.decimal, 0.0145, 0.05, 0.05, 0.52),
+        (MarketKey.player_points, Side.over, 27.5, "Cade Cunningham", "draftkings", 2.0, 0.01, 0.03, 0.035, 0.50),
         (MarketKey.player_points, Side.over, 22.5, "Paolo Banchero", "draftkings", 2.0, 0.01, 0.02, 0.01, 0.50),
     )
     bets = [

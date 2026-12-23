@@ -79,6 +79,8 @@ _PICKS_FOOTER = "1u = 1% bankroll • Lines verified at post time"
 _PART_RESERVE = "\nPart 99 of 99"
 _EASTERN = ZoneInfo("America/New_York")
 _LINE_ATOL = 1e-6
+_HIGH_EDGE = 0.045
+_MEDIUM_EDGE = 0.03
 _ONTARIO_BOOKS = {book.casefold() for book in ONTARIO_BOOKS}
 
 
@@ -1383,7 +1385,7 @@ def _pick_bullet(bet: BetRecommendation, card: _GameCard, pairs: Sequence[Market
     pick = _pick_text(bet, card, _price_label(bet, american, pairs))
     return (
         f"• **{pick}** — **{_units(bet.stake_pct)}** • "
-        f"**Confidence:** {_confidence(bet.ev, bet.edge)} • EV {_pct(bet.ev)}"
+        f"**Confidence:** {_confidence(bet.edge)} • EV {_pct(bet.ev)}"
     )
 
 
@@ -1484,12 +1486,13 @@ def _book_american(bet: BetRecommendation, pairs: Sequence[MarketPair]) -> int |
     return _american_from_decimal(bet.decimal_odds)
 
 
-def _confidence(ev: float, edge: float) -> str:
-    if ev >= 0.04 or edge >= 0.025:
+def _confidence(edge: float) -> str:
+    """Tiers sit above the 2.5% qualifying floor, so they still separate picks."""
+    if edge + 1e-12 >= _HIGH_EDGE:
         return "High"
-    if ev >= 0.025 or edge >= 0.015:
+    if edge + 1e-12 >= _MEDIUM_EDGE:
         return "Medium"
-    return "Standard"
+    return "Low"
 
 
 def _tip_label(moment: datetime) -> str:
