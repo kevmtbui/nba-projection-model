@@ -19,6 +19,7 @@ from src.markets.config import (
     AWAY_H2H_MAX_DECIMAL_ODDS,
     AWAY_H2H_MIN_EDGE,
     DEVIG_METHOD,
+    FLOOR_EXEMPT_MARKETS,
     LINE_ATOL,
     LOGIT_DAMP_SPAN,
     MARKET_BLEND,
@@ -170,8 +171,8 @@ def filter_edges(
     method: DevigMethod | str = DEVIG_METHOD,
     aggregation: Aggregation | str = AGGREGATION,
     weights: Mapping[str, float] | None = None,
-    threshold: float = MIN_EV,
-    min_edge: float = MIN_EDGE,
+    threshold: float | None = None,
+    min_edge: float | None = None,
     books: Collection[str] | None = None,
     target_date: date | None = None,
     market_blend: float = MARKET_BLEND,
@@ -182,7 +183,9 @@ def filter_edges(
 ) -> EdgeBook:
     """Keep offers with ``ev >= threshold`` and ``edge >= min_edge``.
 
-    A non-positive EV is dropped whatever the floors are.
+    Left as ``None``, the floors are ``MIN_EV`` and ``MIN_EDGE``, and zero for
+    ``FLOOR_EXEMPT_MARKETS``. A passed value applies to every market. A
+    non-positive EV is dropped whatever the floors are.
 
     Sharp books set ``p_fair``. A pair none of them quoted is de-vigged from
     the books that did, so a retail-only market is not dropped. ``books``
@@ -226,7 +229,8 @@ def filter_edges(
                 away_h2h_max_decimal_odds,
             )
         )
-    return EdgeBook(target_date=target_date, edges=edges, threshold=threshold, method=chosen)
+    # The book only promises positive EV: exempt markets sit under ``MIN_EV``.
+    return EdgeBook(target_date=target_date, edges=edges, threshold=0.0, method=chosen)
 
 
 def narrow_edges(
@@ -325,8 +329,8 @@ def _price_group(
     method: DevigMethod,
     aggregation: Aggregation | str,
     weights: Mapping[str, float] | None,
-    threshold: float,
-    min_edge: float,
+    threshold: float | None,
+    min_edge: float | None,
     allowed: set[str] | None,
     market_blend: float,
     away_h2h_min_edge: float,
@@ -378,7 +382,12 @@ def _price_group(
             ev = expected_value(p_win, p_loss, outcome.decimal)
             if edge is None or not math.isfinite(ev):
                 continue
-            if ev <= 0.0 or ev + 1e-12 < threshold or edge + 1e-12 < min_edge:
+            exempt = outcome.market.value in FLOOR_EXEMPT_MARKETS
+            ev_floor = threshold if threshold is not None else (0.0 if exempt else MIN_EV)
+            edge_floor = min_edge if min_edge is not None else (None if exempt else MIN_EDGE)
+            if ev <= 0.0 or ev + 1e-12 < ev_floor:
+                continue
+            if edge_floor is not None and edge + 1e-12 < edge_floor:
                 continue
             if not _away_h2h_clears(
                 outcome.market,

@@ -483,6 +483,17 @@ def test_low_ev_and_low_edge_offers_never_reach_the_ledger_or_discord(tmp_path: 
     _assert_nothing_posted(slip)
 
 
+def test_game_totals_keep_any_positive_ev() -> None:
+    board = filter_edges(
+        _priced_game(home_win=0.55, away_win=0.45, total_mean=221.0, over_prob=0.61),
+        [_total_pair(220.5, over=-110, under=-110)],
+        market_blend=0.0,
+    )
+
+    assert [edge.side for edge in board.edges] == [Side.over]
+    assert 0.0 < board.edges[0].ev < MIN_EV
+
+
 def test_zero_dollar_post_exposure_ticket_is_not_recorded_or_posted(tmp_path: Path) -> None:
     book = make_book([make_edge(GAME_ID, p_win=0.55, p_fair=0.50)], target_date=TIP)
     raw = size_book(book, bankroll=BANKROLL)

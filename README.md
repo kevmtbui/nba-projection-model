@@ -201,8 +201,8 @@ Edit the module defaults, or pass the same fields into the function for one call
 | --- | --- | --- |
 | `DEVIG_METHOD` | `multiplicative` | `multiplicative`, `additive`, `power`, or `shin`. |
 | `AGGREGATION` | `weighted` | `weighted`, `median`, or `trimmed_mean`. |
-| `MIN_EV` | `0.025` | `filter_edges(..., threshold=)` keeps rows with EV at least this large. |
-| `MIN_EDGE` | `0.025` | `filter_edges(..., min_edge=)` keeps rows with edge at least this large. |
+| `MIN_EV` | `0.025` | `filter_edges(..., threshold=)` keeps rows with EV at least this large. Game totals need only a positive EV. |
+| `MIN_EDGE` | `0.025` | `filter_edges(..., min_edge=)` keeps rows with edge at least this large. Game totals have no edge floor. |
 | `AWAY_H2H_MIN_EDGE` | `0.045` | Stricter edge floor for away moneylines. |
 | `AWAY_H2H_MAX_DECIMAL_ODDS` | `3.25` | Away moneylines longer than this price are dropped. |
 | `PRETIP_BUFFER_MINUTES` | `2` | A run drops a market whose `commence_time` is missing or at or before now plus this many minutes. |
@@ -231,7 +231,7 @@ Odds conversion and edge pricing:
 - `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
 - American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
 - `filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced.
-- Every market must clear `MIN_EV` and `MIN_EDGE`. Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`.
+- Every market except game totals must clear `MIN_EV` and `MIN_EDGE`; totals need only a positive EV. Passing `threshold` or `min_edge` applies that floor to every market. Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`.
 - When `now` is set, `filter_edges` drops a pair whose `commence_time` is missing or at or before `now + PRETIP_BUFFER_MINUTES`. A naive tip stamp is read as `America/New_York`. `run_slate` sets `now` from the wall clock unless `allow_stale_clock` is set, including a late-scratch rerun.
 - `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned.
 

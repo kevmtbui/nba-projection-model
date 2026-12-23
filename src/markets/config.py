@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-# Every market needs at least this stake-fraction EV and this probability edge.
+# Minimum stake-fraction EV and probability edge. Game totals are exempt and
+# keep any positive EV: their settled low-edge bets were profitable.
 MIN_EV = 0.025
 MIN_EDGE = 0.025
+FLOOR_EXEMPT_MARKETS = ("totals",)
 # Away moneylines were the leak in the settled h2h ledger: mid-dogs and
 # longshots were systematically over-projected, so they carry a stricter edge
 # floor and a price ceiling. Both away thresholds must clear.
