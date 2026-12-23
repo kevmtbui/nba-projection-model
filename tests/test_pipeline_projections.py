@@ -245,7 +245,7 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
                 "--offline",
                 "--allow-stale-clock",
                 "--n-sims",
-                "16",
+                "48",
                 "--seed",
                 "0",
                 "--charts",

@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
+import polars as pl
 import pytest
 
-from src.features.schema import ContextBlock, MatchupVector, PaceBlock
-from src.markets.config import AWAY_H2H_MAX_DECIMAL_ODDS, AWAY_H2H_MIN_EDGE, PRETIP_BUFFER_MINUTES
+from src.features.schema import ContextBlock, MatchupSlate, MatchupVector, PaceBlock
+from src.markets.config import (
+    AWAY_H2H_MAX_DECIMAL_ODDS,
+    AWAY_H2H_MIN_EDGE,
+    MIN_EDGE,
+    MIN_EV,
+    PRETIP_BUFFER_MINUTES,
+)
 from src.markets.ev import filter_edges
 from src.markets.odds import american_to_decimal, implied_from_american
 from src.markets.schema import BookOutcome, MarketKey, MarketPair, Side
+from src.pipeline.discord import post_picks, post_slip
 from src.pipeline.exposure import apply_open_exposure
 from src.pipeline.ledger import Ledger, record_slip
+from src.pipeline.ledger import summarize as summarize_ledger
 from src.pipeline.runner import run_slate
+from src.pipeline.schema import Grade, TicketStatus
 from src.simulation.engine import run_game, summarize
 from src.simulation.parameters import ensure_home_court, prepare_game
 from src.simulation.priors import home_court_points
@@ -26,7 +38,8 @@ from src.simulation.schema import (
     TotalDistribution,
 )
 from src.sizing import size_book
-from src.sizing.schema import SizingConfig
+from src.sizing.config import MAX_SIDE_PCT
+from src.sizing.schema import BetSlip, SizingConfig
 from src.storage import ParquetLake
 from tests.sizing_support import make_book, make_edge
 
@@ -94,6 +107,8 @@ def test_away_underdog_filter_keeps_home_longshots_and_totals() -> None:
         _priced_game(home_win=0.57, away_win=0.43, total_mean=220.0),
         [_h2h(-150, 140)],
         market_blend=0.0,
+        threshold=0.0,
+        min_edge=0.0,
         away_h2h_min_edge=0.0,
     )
     away = next(edge for edge in ungated_away.edges if edge.market is MarketKey.h2h and edge.side is Side.away)
@@ -105,6 +120,8 @@ def test_away_underdog_filter_keeps_home_longshots_and_totals() -> None:
         _priced_game(home_win=0.57, away_win=0.43, total_mean=220.0),
         [_h2h(-150, 140)],
         market_blend=0.0,
+        threshold=0.0,
+        min_edge=0.0,
     )
     assert all(not (edge.market is MarketKey.h2h and edge.side is Side.away) for edge in low_edge_away.edges)
     assert AWAY_H2H_MIN_EDGE == pytest.approx(0.045)
@@ -398,6 +415,136 @@ def test_dust_delta_below_min_bet_is_skipped(tmp_path: Path) -> None:
     )
     resized = apply_open_exposure(bumped_slip, records=[open_row])
     assert resized.bets == []
+
+
+def test_spread_and_moneyline_share_one_side_cap_across_runs(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger"
+    cap = MAX_SIDE_PCT * BANKROLL
+    spread_book = make_book(
+        [make_edge(GAME_ID, market=MarketKey.spreads, line=-1.5, decimal_odds=1.952381, p_win=0.54, p_fair=0.50)],
+        target_date=TIP,
+    )
+    spread = record_slip(
+        size_book(spread_book, bankroll=BANKROLL), spread_book, placed_at=COMMENCE, root=ledger
+    )[0]
+    assert 0.0 < spread.stake_amount < cap
+
+    later_book = make_book(
+        [make_edge(GAME_ID, decimal_odds=1.909091, p_win=0.5537, p_fair=0.50)],
+        target_date=TIP,
+    )
+    raw = size_book(later_book, bankroll=BANKROLL)
+    assert spread.stake_amount + raw.bets[0].stake_amount > cap
+    resized = apply_open_exposure(raw, ledger=ledger)
+    assert resized.slate_stake_amount == pytest.approx(cap - spread.stake_amount)
+    record_slip(resized, later_book, placed_at=COMMENCE, root=ledger)
+    assert sum(row.stake_amount for row in Ledger(ledger).records(TIP)) == pytest.approx(cap)
+    assert apply_open_exposure(raw, ledger=ledger).bets == []
+
+    other_side = make_book(
+        [make_edge(GAME_ID, side=Side.away, decimal_odds=1.909091, p_win=0.5537, p_fair=0.50)],
+        target_date=TIP,
+    )
+    other = size_book(other_side, bankroll=BANKROLL)
+    assert apply_open_exposure(other, ledger=ledger).slate_stake_amount == pytest.approx(other.slate_stake_amount)
+
+
+@pytest.mark.parametrize("unit", [None, 30.0])
+def test_a_single_side_ticket_is_clipped_to_the_side_cap(unit: float | None) -> None:
+    config = SizingConfig(bankroll=BANKROLL, unit=unit)
+    slip = size_book(make_book([make_edge(GAME_ID, p_win=0.70, p_fair=0.50)]), bankroll=BANKROLL, config=config)
+    assert 0.0 < slip.slate_stake_amount <= MAX_SIDE_PCT * BANKROLL + 1e-6
+
+
+def test_low_ev_and_low_edge_offers_never_reach_the_ledger_or_discord(tmp_path: Path) -> None:
+    assert MIN_EV >= 0.025 and MIN_EDGE >= 0.025
+    low_ev = filter_edges(
+        _priced_game(home_win=0.53, away_win=0.47, total_mean=220.0),
+        [_h2h(-110, -110)],
+        market_blend=0.0,
+    )
+    low_edge = filter_edges(
+        _priced_game(home_win=0.267, away_win=0.733, total_mean=220.0),
+        [_h2h(290, -350)],
+        market_blend=0.0,
+    )
+    cleared = filter_edges(
+        _priced_game(home_win=0.56, away_win=0.44, total_mean=220.0),
+        [_h2h(-110, -110)],
+        market_blend=0.0,
+        target_date=TIP,
+    )
+    assert low_ev.edges == []
+    assert low_edge.edges == []
+    assert [edge.side for edge in cleared.edges] == [Side.home]
+
+    slip = size_book(low_ev.model_copy(update={"target_date": TIP}), bankroll=BANKROLL)
+    assert record_slip(slip, low_ev.model_copy(update={"target_date": TIP}), placed_at=COMMENCE, root=tmp_path) == []
+    _assert_nothing_posted(slip)
+
+
+def test_zero_dollar_post_exposure_ticket_is_not_recorded_or_posted(tmp_path: Path) -> None:
+    book = make_book([make_edge(GAME_ID, p_win=0.55, p_fair=0.50)], target_date=TIP)
+    raw = size_book(book, bankroll=BANKROLL)
+    first = record_slip(raw, book, placed_at=COMMENCE, root=tmp_path)[0]
+    open_stake = raw.bets[0].stake_amount - 0.40
+    nearly_full = first.model_copy(
+        update={"stake_amount": open_stake, "stake_pct": open_stake / BANKROLL}
+    )
+
+    resized = apply_open_exposure(raw, records=[nearly_full])
+
+    assert resized.bets == []
+    assert record_slip(resized, book, placed_at=COMMENCE, root=tmp_path / "second") == []
+    _assert_nothing_posted(resized)
+
+
+def test_delta_rows_add_stake_and_pnl_without_adding_a_bet(tmp_path: Path) -> None:
+    book = make_book([make_edge(GAME_ID, p_win=0.55, p_fair=0.50)], target_date=TIP)
+    base = record_slip(size_book(book, bankroll=BANKROLL), book, placed_at=COMMENCE, root=tmp_path)[0]
+    won = base.model_copy(
+        update={"status": TicketStatus.settled, "result": Grade.win, "pnl": 90.0, "stake_amount": 100.0}
+    )
+    top_up = won.model_copy(update={"is_delta": True, "stake_amount": 10.0, "pnl": 9.0})
+
+    report = summarize_ledger([won, top_up], TIP)
+
+    assert (report.tickets, report.settled, report.wins) == (1, 1, 1)
+    assert report.staked == pytest.approx(110.0)
+    assert report.pnl == pytest.approx(99.0)
+
+
+def test_ledger_view_reads_is_delta_as_false_on_older_partitions(tmp_path: Path) -> None:
+    book = make_book([make_edge(GAME_ID, p_win=0.55, p_fair=0.50)], target_date=TIP)
+    record_slip(size_book(book, bankroll=BANKROLL), book, placed_at=COMMENCE, root=tmp_path)
+    current = next(tmp_path.glob("date=*/bets.parquet"))
+    older = tmp_path / "date=2024-11-19" / "bets.parquet"
+    older.parent.mkdir()
+    pl.read_parquet(current).drop("is_delta").write_parquet(older)
+
+    rows = Ledger(tmp_path).connect().execute("SELECT is_delta FROM ledger").fetchall()
+
+    assert rows == [(False,), (False,)]
+
+
+def _assert_nothing_posted(slip: BetSlip) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    slate = MatchupSlate(
+        target_date=TIP,
+        feature_cutoff=TIP,
+        games={GAME_ID: _matchup()},
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_slip(slip, url="https://discord.test/main", client=client, slate=slate)
+        assert post_picks(slip, url="https://discord.test/picks", client=client) is None
+    assert len(seen) == 1
+    description = json.loads(seen[0].content)["embeds"][0]["description"]
+    assert description == "No +EV bets found."
 
 
 def _matchup(**overrides: object) -> MatchupVector:

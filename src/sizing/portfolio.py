@@ -1,4 +1,4 @@
-"""Same-game haircut, then per-bet, per-game, and slate caps.
+"""Same-game haircut, then per-bet, per-side, per-game, and slate caps.
 
 Draws settle every leg: maximize mean log wealth on the unscaled stake and
 multiply by ``kelly_fraction``, so comoving legs share one fractional budget.
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -263,6 +263,8 @@ def _apply_caps(tickets: Sequence[_Ticket], config: SizingConfig) -> None:
             ticket.stake_pct = 0.0
         else:
             ticket.stake_pct = min(ticket.stake_pct, config.max_bet_pct)
+    for group in _side_groups(tickets):
+        _scale_to(group, config.max_side_pct)
     for group in _group(tickets).values():
         _scale_to(group, config.max_game_pct)
     _scale_to(tickets, config.max_slate_pct)
@@ -302,7 +304,9 @@ def _peel(tickets: Sequence[_Ticket], config: SizingConfig) -> None:
     for _ in range(int(bankroll / unit) + len(tickets) + 2):
         offender = _over_bet(tickets, bet_cap)
         if offender is None:
-            offender = _over_game(tickets, game_cap)
+            offender = _over_group(_side_groups(tickets), config.max_side_pct * bankroll)
+        if offender is None:
+            offender = _over_group(_group(tickets).values(), game_cap)
         if offender is None and _amount_sum(tickets) > slate_cap + 1e-6:
             offender = _largest(tickets)
         if offender is None:
@@ -323,7 +327,7 @@ def _slip(book: EdgeBook, config: SizingConfig, tickets: Sequence[_Ticket]) -> B
         amount = _cash(ticket, config.bankroll)
         if amount <= 0.0 or ticket.stake_pct <= 0.0:
             continue
-        if config.min_bet_pct > 0.0 and amount + 1e-8 < config.min_bet_pct * config.bankroll:
+        if amount + 1e-8 < max(config.min_stake_amount, config.min_bet_pct * config.bankroll):
             continue
         bets.append(_recommendation(ticket, config.bankroll, amount))
         grouped.setdefault(ticket.edge.game_id, []).append(ticket)
@@ -640,9 +644,18 @@ def _over_bet(tickets: Sequence[_Ticket], cap: float) -> _Ticket | None:
     return _largest(offenders)
 
 
-def _over_game(tickets: Sequence[_Ticket], cap: float) -> _Ticket | None:
+def _side_groups(tickets: Sequence[_Ticket]) -> list[list[_Ticket]]:
+    """Spread and moneyline tickets grouped by the team they back."""
+    grouped: dict[tuple[str, Side], list[_Ticket]] = defaultdict(list)
+    for ticket in tickets:
+        if ticket.edge.market in _SIDE_MARKETS:
+            grouped[(ticket.edge.game_id, ticket.edge.side)].append(ticket)
+    return list(grouped.values())
+
+
+def _over_group(groups: Iterable[Sequence[_Ticket]], cap: float) -> _Ticket | None:
     worst: tuple[float, _Ticket] | None = None
-    for group in _group(tickets).values():
+    for group in groups:
         total = sum(ticket.stake_amount or 0.0 for ticket in group)
         if total > cap + 1e-6:
             candidate = _largest(group)

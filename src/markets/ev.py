@@ -19,10 +19,11 @@ from src.markets.config import (
     AWAY_H2H_MAX_DECIMAL_ODDS,
     AWAY_H2H_MIN_EDGE,
     DEVIG_METHOD,
-    EV_THRESHOLD,
     LINE_ATOL,
     LOGIT_DAMP_SPAN,
     MARKET_BLEND,
+    MIN_EDGE,
+    MIN_EV,
     PRETIP_BUFFER_MINUTES,
     SHARP_WEIGHTS,
     STAT_BY_MARKET,
@@ -169,7 +170,8 @@ def filter_edges(
     method: DevigMethod | str = DEVIG_METHOD,
     aggregation: Aggregation | str = AGGREGATION,
     weights: Mapping[str, float] | None = None,
-    threshold: float = EV_THRESHOLD,
+    threshold: float = MIN_EV,
+    min_edge: float = MIN_EDGE,
     books: Collection[str] | None = None,
     target_date: date | None = None,
     market_blend: float = MARKET_BLEND,
@@ -178,7 +180,9 @@ def filter_edges(
     away_h2h_min_edge: float = AWAY_H2H_MIN_EDGE,
     away_h2h_max_decimal_odds: float = AWAY_H2H_MAX_DECIMAL_ODDS,
 ) -> EdgeBook:
-    """Keep offers with EV strictly above ``threshold``.
+    """Keep offers with ``ev >= threshold`` and ``edge >= min_edge``.
+
+    A non-positive EV is dropped whatever the floors are.
 
     Sharp books set ``p_fair``. A pair none of them quoted is de-vigged from
     the books that did, so a retail-only market is not dropped. ``books``
@@ -187,8 +191,7 @@ def filter_edges(
     win probability toward that fair price before EV is computed.
 
     Away moneylines also need ``edge >= away_h2h_min_edge`` and
-    ``decimal_odds <= away_h2h_max_decimal_odds``. Home moneylines and totals
-    keep the EV threshold only. When ``now`` is set, a pair whose
+    ``decimal_odds <= away_h2h_max_decimal_odds``. When ``now`` is set, a pair whose
     ``commence_time`` is at or before ``now + pretip_buffer_minutes`` is
     dropped, including games already in progress. A missing tip time is
     rejected while that cutoff clock is active.
@@ -216,6 +219,7 @@ def filter_edges(
                 aggregation,
                 weights,
                 threshold,
+                min_edge,
                 allowed,
                 market_blend,
                 away_h2h_min_edge,
@@ -322,6 +326,7 @@ def _price_group(
     aggregation: Aggregation | str,
     weights: Mapping[str, float] | None,
     threshold: float,
+    min_edge: float,
     allowed: set[str] | None,
     market_blend: float,
     away_h2h_min_edge: float,
@@ -371,7 +376,9 @@ def _price_group(
             )
             edge = model_edge(p_win, p_push, fair.p_fair[index])
             ev = expected_value(p_win, p_loss, outcome.decimal)
-            if edge is None or not math.isfinite(ev) or ev <= threshold:
+            if edge is None or not math.isfinite(ev):
+                continue
+            if ev <= 0.0 or ev + 1e-12 < threshold or edge + 1e-12 < min_edge:
                 continue
             if not _away_h2h_clears(
                 outcome.market,

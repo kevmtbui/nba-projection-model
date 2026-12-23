@@ -6,7 +6,8 @@ same position. Featured ``h2h`` and ``totals`` use a blank subject, so those
 slips still match. Distinct team-total or player subjects cannot collide. A
 new ticket stakes only the positive Kelly delta, dust below ``min_bet_pct`` is
 dropped, and the day's open stake plus the new tickets stay inside the slate
-and game caps.
+and game caps. Spread and moneyline stake on one team also shares a single
+``max_side_pct`` cap, so a later run cannot stack one market on the other.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from src.pipeline.schema import BetRecord, TicketStatus
 from src.sizing.schema import BetRecommendation, BetSlip, Exposure, GameExposure
 
 _OPEN = {TicketStatus.open, TicketStatus.closed}
+_SIDE_MARKETS = {MarketKey.h2h, MarketKey.spreads}
 
 
 def apply_open_exposure(
@@ -38,13 +40,17 @@ def apply_open_exposure(
         return slip
     by_selection: dict[tuple[str, MarketKey, Side, str], float] = defaultdict(float)
     by_game: dict[str, float] = defaultdict(float)
+    by_side: dict[tuple[str, Side], float] = defaultdict(float)
     open_total = 0.0
     for row in open_rows:
         by_selection[_selection(row.game_id, row.market, row.side, row.subject)] += row.stake_amount
         by_game[row.game_id] += row.stake_amount
         open_total += row.stake_amount
+        if row.market in _SIDE_MARKETS:
+            by_side[(_game_key(row.game_id), row.side)] += row.stake_amount
     bankroll = slip.bankroll
-    min_stake = slip.config.min_bet_pct * bankroll
+    min_stake = max(slip.config.min_stake_amount, slip.config.min_bet_pct * bankroll)
+    side_cap = slip.config.max_side_pct * bankroll
     game_cap = slip.config.max_game_pct * bankroll
     slate_room = max(0.0, slip.config.max_slate_pct * bankroll - open_total)
     kept: list[BetRecommendation] = []
@@ -53,11 +59,16 @@ def apply_open_exposure(
         delta = bet.stake_amount - existing
         game_room = max(0.0, game_cap - by_game[bet.game_id])
         stake = min(delta, game_room, bet.stake_amount)
-        if not _clears_floor(stake, min_stake, slip.config.min_bet_pct):
+        side = (_game_key(bet.game_id), bet.side)
+        if bet.market in _SIDE_MARKETS:
+            stake = min(stake, max(0.0, side_cap - by_side[side]))
+        if not _clears_floor(stake, min_stake):
             continue
+        if bet.market in _SIDE_MARKETS:
+            by_side[side] += stake
         kept.append(_resize(bet, stake, bankroll))
         by_game[bet.game_id] += stake
-    kept = _fit_slate(kept, slate_room, bankroll, min_stake, slip.config.min_bet_pct)
+    kept = _fit_slate(kept, slate_room, bankroll, min_stake)
     return _rebuild(slip, kept)
 
 
@@ -67,10 +78,12 @@ def _selection(
     side: Side,
     subject: str | None,
 ) -> tuple[str, MarketKey, Side, str]:
+    return (_game_key(game_id), market, side, _subject_key(subject))
+
+
+def _game_key(game_id: str) -> str:
     cleaned = game_id.strip()
-    if cleaned.isdigit():
-        cleaned = cleaned.zfill(10)
-    return (cleaned, market, side, _subject_key(subject))
+    return cleaned.zfill(10) if cleaned.isdigit() else cleaned
 
 
 def _subject_key(subject: str | None) -> str:
@@ -79,12 +92,8 @@ def _subject_key(subject: str | None) -> str:
     return subject.strip().casefold()
 
 
-def _clears_floor(stake: float, min_stake: float, min_bet_pct: float) -> bool:
-    if stake <= 1e-8:
-        return False
-    if min_bet_pct > 0.0 and stake + 1e-8 < min_stake:
-        return False
-    return True
+def _clears_floor(stake: float, min_stake: float) -> bool:
+    return stake > 1e-8 and stake + 1e-8 >= min_stake
 
 
 def _resize(bet: BetRecommendation, stake_amount: float, bankroll: float) -> BetRecommendation:
@@ -103,7 +112,6 @@ def _fit_slate(
     room: float,
     bankroll: float,
     min_stake: float,
-    min_bet_pct: float,
 ) -> list[BetRecommendation]:
     total = sum(bet.stake_amount for bet in bets)
     if total <= room + 1e-8:
@@ -114,7 +122,7 @@ def _fit_slate(
     fitted: list[BetRecommendation] = []
     for bet in bets:
         stake = bet.stake_amount * scale
-        if not _clears_floor(stake, min_stake, min_bet_pct):
+        if not _clears_floor(stake, min_stake):
             continue
         fitted.append(_resize(bet, stake, bankroll))
     return fitted

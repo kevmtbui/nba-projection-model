@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-# Keep a row when EV is strictly above this stake-fraction.
-EV_THRESHOLD = 0.0
+# Every market needs at least this stake-fraction EV and this probability edge.
+MIN_EV = 0.025
+MIN_EDGE = 0.025
 # Away moneylines were the leak in the settled h2h ledger: mid-dogs and
-# longshots were systematically over-projected. Home moneylines and totals
-# keep the EV-only gate. Both away thresholds must clear.
+# longshots were systematically over-projected, so they carry a stricter edge
+# floor and a price ceiling. Both away thresholds must clear.
 AWAY_H2H_MIN_EDGE = 0.045
 AWAY_H2H_MAX_DECIMAL_ODDS = 3.25
 # A quote at or inside this many minutes of tip is treated as in-play.

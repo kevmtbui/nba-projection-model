@@ -84,7 +84,8 @@ def test_slate_cap_scales_the_book():
         )
         for index in range(4)
     ]
-    slip = size_book(make_book(edges), bankroll=BANKROLL)
+    config = SizingConfig(bankroll=BANKROLL, max_side_pct=0.03)
+    slip = size_book(make_book(edges), bankroll=BANKROLL, config=config)
     assert slip.slate_stake_pct == pytest.approx(0.10, abs=1e-12)
     assert all(bet.stake_pct == pytest.approx(0.025, abs=1e-12) for bet in slip.bets)
 

@@ -187,7 +187,7 @@ When `DISCORD_PICKS_WEBHOOK_URL` is set, `run --discord` also posts a public pic
 
 `report` with no date sums every partition: tickets, settled counts, stake, pnl, ROI, and mean CLV.
 
-The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Open exposure for a later run is coarser: `(target_date, game_id, market, side, subject)`, so a total whose line moved still counts as the same position, while distinct team-total or player subjects do not collide. The later ticket stakes only `max(0, new_target_stake - existing_open_stake)`, dust below `min_bet_pct` is dropped, and a recorded line-tick increment is tagged `is_delta`. The day's open stake plus the new tickets stay inside `max_slate_pct`.
+The idempotency key is `(target_date, game_id, book, market, side, line, subject)`. A second insert of that key is a no-op. Open exposure for a later run is coarser: `(target_date, game_id, market, side, subject)`, so a total whose line moved still counts as the same position, while distinct team-total or player subjects do not collide. The later ticket stakes only `max(0, new_target_stake - existing_open_stake)`, dust below `min_bet_pct` is dropped, and a recorded line-tick increment is tagged `is_delta`. The day's open stake plus the new tickets stay inside `max_slate_pct`, and `spreads` plus `h2h` stake on one side of a game stays inside `max_side_pct`. Stakes under `min_stake_amount` are dropped. `is_delta` rows add stake and pnl to a report but not to its ticket or W-L-P counts.
 
 `record_slip` stores `decimal_odds`, `stake_amount`, `stake_pct`, `ev`, `edge`, `p_open_fair`, `expected_profit`, and `bankroll`, and joins `p_win`, `p_push`, and `p_loss` from the `EdgeBook`.
 
@@ -201,8 +201,9 @@ Edit the module defaults, or pass the same fields into the function for one call
 | --- | --- | --- |
 | `DEVIG_METHOD` | `multiplicative` | `multiplicative`, `additive`, `power`, or `shin`. |
 | `AGGREGATION` | `weighted` | `weighted`, `median`, or `trimmed_mean`. |
-| `EV_THRESHOLD` | `0.0` | `filter_edges(..., threshold=)` keeps rows with EV strictly above this. |
-| `AWAY_H2H_MIN_EDGE` | `0.045` | Away moneylines also need edge at least this large. Home h2h and totals keep `EV_THRESHOLD` only. |
+| `MIN_EV` | `0.025` | `filter_edges(..., threshold=)` keeps rows with EV at least this large. |
+| `MIN_EDGE` | `0.025` | `filter_edges(..., min_edge=)` keeps rows with edge at least this large. |
+| `AWAY_H2H_MIN_EDGE` | `0.045` | Stricter edge floor for away moneylines. |
 | `AWAY_H2H_MAX_DECIMAL_ODDS` | `3.25` | Away moneylines longer than this price are dropped. |
 | `PRETIP_BUFFER_MINUTES` | `2` | A run drops a market whose `commence_time` is missing or at or before now plus this many minutes. |
 | `SHARP_WEIGHTS` | pinnacle 0.55, lowvig 0.25, betonlineag 0.20 | Renormalized over the sharp books present. |
@@ -220,7 +221,7 @@ Edit the module defaults, or pass the same fields into the function for one call
 from src.markets import filter_edges
 from src.markets.config import ONTARIO_BOOKS
 
-book = filter_edges(sims, pairs, method="power", books=ONTARIO_BOOKS, threshold=0.02)
+book = filter_edges(sims, pairs, method="power", books=ONTARIO_BOOKS, threshold=0.03)
 ```
 
 Odds conversion and edge pricing:
@@ -230,7 +231,7 @@ Odds conversion and edge pricing:
 - `normalize` pairs two-way prices per book, event, market, line, and subject. Period keys and one-sided outcomes are dropped. The first listed price wins when a side is repeated.
 - American `a > 0` converts as decimal `1 + a/100` and raw `100/(a+100)`. American `a < 0` converts as decimal `1 + 100/|a|` and raw `|a|/(|a|+100)`. Decimal `d > 1` has raw `1/d`.
 - `filter_edges` prices a `GameSimulation` or `SlateSimulation`. Moneyline push is 0. Spreads and totals push when the line is an integer. Player props use `GameDraws` counts when those draws are passed. A half-point with only quantiles inverts the grid. An integer prop without draws is left unpriced.
-- Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`. Home moneylines and totals do not use those two floors.
+- Every market must clear `MIN_EV` and `MIN_EDGE`. Away moneylines must also clear `AWAY_H2H_MIN_EDGE` and stay at or under `AWAY_H2H_MAX_DECIMAL_ODDS`.
 - When `now` is set, `filter_edges` drops a pair whose `commence_time` is missing or at or before `now + PRETIP_BUFFER_MINUTES`. A naive tip stamp is read as `America/New_York`. `run_slate` sets `now` from the wall clock unless `allow_stale_clock` is set, including a late-scratch rerun.
 - `EV = p_win * (decimal_odds - 1) - p_loss`. `edge = p_win / (1 - p_push) - p_fair`. Every book enters the consensus. `books=ONTARIO_BOOKS` limits the rows that are returned.
 
@@ -257,6 +258,8 @@ Caps must nest: `min_bet_pct <= max_bet_pct <= max_game_pct <= max_slate_pct <= 
 | `min_bet_pct` | `0` | Stakes under this drop. |
 | `max_bet_pct` | `0.03` | Per-ticket cap. Stakes over this clip. |
 | `max_game_pct` | `0.05` | Per-game cap. |
+| `max_side_pct` | `0.02` | Combined spread and moneyline cap on one team in one game, across runs. |
+| `min_stake_amount` | `1.0` | Tickets under this many dollars are dropped. |
 | `max_slate_pct` | `0.10` | Slate cap. |
 | `anchor` | `model` | `model`, `sharp`, or `min`. |
 | `unit` | `None` | Dollar size. When set, rounds half away from zero and peels back onto the caps. |

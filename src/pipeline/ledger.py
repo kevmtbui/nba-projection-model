@@ -363,11 +363,18 @@ def grade_settled(
 
 
 def summarize(rows: Sequence[BetRecord], target_date: date | None) -> LedgerReport:
-    """ROI on settled stake, and mean CLV on rows that have a close."""
-    settled = [row for row in rows if row.result is not None and row.pnl is not None]
-    staked = float(sum(row.stake_amount for row in settled))
-    pnl = float(sum(row.pnl or 0.0 for row in settled))
-    closed = [pair for row in rows if (pair := _clv_pair(row)) is not None]
+    """ROI on settled stake, and mean CLV on tickets that have a close.
+
+    ``is_delta`` rows top up an earlier ticket. Their stake and pnl are summed,
+    but they do not add to the ticket or W-L-P counts, and their CLV is folded
+    into that ticket by stake.
+    """
+    graded = [row for row in rows if _graded(row)]
+    staked = float(sum(row.stake_amount for row in graded))
+    pnl = float(sum(row.pnl or 0.0 for row in graded))
+    tickets = _tickets(rows)
+    settled = [ticket[0] for ticket in tickets if _graded(ticket[0])]
+    closed = [pair for ticket in tickets if (pair := _ticket_clv(ticket)) is not None]
     mean_clv = None if not closed else float(sum(pair[0] for pair in closed) / len(closed))
     mean_clv_ev = None if not closed else float(sum(pair[1] for pair in closed) / len(closed))
     wins = sum(row.result is Grade.win for row in settled)
@@ -375,17 +382,49 @@ def summarize(rows: Sequence[BetRecord], target_date: date | None) -> LedgerRepo
     losses = sum(row.result is Grade.loss for row in settled)
     return LedgerReport(
         target_date=target_date,
-        tickets=len(rows),
+        tickets=len(tickets),
         settled=len(settled),
         wins=wins,
         pushes=pushes,
         losses=losses,
-        unsettled=len(rows) - len(settled),
+        unsettled=len(tickets) - len(settled),
         staked=staked,
         pnl=pnl,
         roi=None if staked == 0.0 else pnl / staked,
         mean_clv=mean_clv,
         mean_clv_ev=mean_clv_ev,
+    )
+
+
+def _graded(row: BetRecord) -> bool:
+    return row.result is not None and row.pnl is not None
+
+
+def _tickets(rows: Sequence[BetRecord]) -> list[list[BetRecord]]:
+    """Each original row, followed by the later ``is_delta`` rows that top it up."""
+    tickets: list[list[BetRecord]] = []
+    latest: dict[tuple[date, str, MarketKey, Side, str], list[BetRecord]] = {}
+    for row in rows:
+        key = (row.target_date, *_position_key(row))
+        if row.is_delta and key in latest:
+            latest[key].append(row)
+            continue
+        latest[key] = [row]
+        tickets.append(latest[key])
+    return tickets
+
+
+def _ticket_clv(ticket: Sequence[BetRecord]) -> tuple[float, float] | None:
+    """Stake-weighted ``(clv_prob, clv_ev)`` over the rows that have a close."""
+    priced = [(row.stake_amount, pair) for row in ticket if (pair := _clv_pair(row)) is not None]
+    if len(priced) < 2:
+        return priced[0][1] if priced else None
+    total = sum(stake for stake, _pair in priced)
+    if total <= 0.0:
+        return priced[0][1]
+    return (
+        sum(stake * pair[0] for stake, pair in priced) / total,
+        sum(stake * pair[1] for stake, pair in priced) / total,
     )
 
 
@@ -730,16 +769,17 @@ def _dump(row: BetRecord) -> dict[str, object]:
 
 
 def _ledger_columns(files: Sequence[Path]) -> list[str]:
-    """Select stored columns, and fill ``is_delta`` on partitions written before it."""
+    """Select stored columns. ``is_delta`` is false on partitions written before it."""
     present: set[str] = set()
     for path in files:
         present.update(pl.read_parquet_schema(path))
     selected: list[str] = []
     for name, sql_type in _SQL_TYPES.items():
-        if name in present:
+        if name == "is_delta":
+            # union_by_name leaves older partitions NULL once any file has it.
+            selected.append("COALESCE(is_delta, FALSE) AS is_delta" if name in present else "FALSE AS is_delta")
+        elif name in present:
             selected.append(name)
-        elif name == "is_delta":
-            selected.append("FALSE AS is_delta")
         else:
             selected.append(f"NULL::{sql_type} AS {name}")
     return selected

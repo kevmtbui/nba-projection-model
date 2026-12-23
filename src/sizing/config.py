@@ -9,6 +9,10 @@ KELLY_FRACTION = 0.25
 MAX_BET_PCT = 0.03
 MIN_BET_PCT = 0.0
 MAX_GAME_PCT = 0.05
+# Spread plus moneyline stake on one team in one game, across every run that day.
+MAX_SIDE_PCT = 0.02
+# Tickets under this many dollars are dropped, so no card shows a $0 stake.
+MIN_STAKE_AMOUNT = 1.0
 MAX_SLATE_PCT = 0.10
 # One price per contract, then the two highest-EV bets on a game.
 MAX_BETS_PER_GAME = 2

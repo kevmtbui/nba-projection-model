@@ -19,8 +19,10 @@ from src.sizing.config import (
     MAX_BET_PCT,
     MAX_BETS_PER_GAME,
     MAX_GAME_PCT,
+    MAX_SIDE_PCT,
     MAX_SLATE_PCT,
     MIN_BET_PCT,
+    MIN_STAKE_AMOUNT,
     UNIT,
 )
 
@@ -52,6 +54,8 @@ class SizingConfig(BaseModel):
     min_bet_pct: float = Field(default=MIN_BET_PCT, ge=0, le=1)
     max_game_pct: float = Field(default=MAX_GAME_PCT, gt=0, le=1)
     max_slate_pct: float = Field(default=MAX_SLATE_PCT, gt=0, le=1)
+    max_side_pct: float = Field(default=MAX_SIDE_PCT, gt=0, le=1)
+    min_stake_amount: float = Field(default=MIN_STAKE_AMOUNT, ge=0)
     max_bets_per_game: int | None = MAX_BETS_PER_GAME
     unit: float | None = UNIT
     anchor: Anchor = Anchor.model
