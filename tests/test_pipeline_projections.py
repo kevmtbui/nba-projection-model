@@ -87,6 +87,7 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr("src.pipeline.cli._posted", list)  # routing only
     _refuse_sockets(monkeypatch)
     monkeypatch.delenv("DISCORD_PICKS_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
@@ -162,7 +163,7 @@ def test_offline_run_prints_players_and_attaches_the_chart(
     description = body["embeds"][0]["description"]
     assert body["embeds"][0]["title"] == "NBA Model Output — 2024-11-20"
     assert description.startswith("**Bets:")
-    assert "PRA" in description
+    assert "PRA" not in description
     assert len(description) <= 4096
 
 
@@ -170,6 +171,7 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("src.pipeline.cli._posted", list)  # routing only
     _refuse_sockets(monkeypatch)
     monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
     monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
@@ -222,13 +224,14 @@ def test_run_discord_posts_charts_privately_and_picks_publicly(
     assert len(private_body["embeds"]) == 1
     private_text = private_body["embeds"][0]["description"]
     assert private_text.startswith("**Bets:")
-    assert "PRA" in private_text
+    assert "PRA" not in private_text
     assert len(private_text) <= 4096
     assert " | Total " not in private_text
     assert public.headers["content-type"].startswith("application/json")
     assert "NBA Model Picks — 2024-11-20".encode() in public.content
     assert b"1u = 1% bankroll" in public.content
-    assert b"$" not in public.content
+    assert b"Balance: $100.00" in public.content
+    assert b"10,000" not in public.content
     assert b"\x89PNG" not in public.content
     assert b"slate_projections.png" not in public.content
 

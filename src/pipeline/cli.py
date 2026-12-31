@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import httpx
 
-from src.config import LEDGER_DIR, REPORTS_DIR
+from src.config import (
+    LEDGER_DIR,
+    PICKS_BALANCE_START,
+    PICKS_START_BALANCE,
+    POSTED_BOOK,
+    POSTED_MARKET,
+    REPORTS_DIR,
+)
 from src.markets import load_snapshot
 from src.pipeline.boxscore import format_player_box_scores
-from src.pipeline.discord import extra_picks_webhook, post_picks, post_pretip_alert, post_report, post_slip
+from src.pipeline.discord import extra_picks_webhook, narrow_slip, post_picks, post_pretip_alert, post_report, post_slip
 from src.pipeline.ledger import Ledger, grade_settled, record_slip, stamp_closing
 from src.pipeline.runner import close_slate, prepare_closing_pairs, pretip_check, run_slate
 from src.pipeline.schema import CloseReport, LedgerReport
 from src.simulation.config import N_SIMS
-from src.sizing.schema import BetSlip
+from src.sizing.schema import BetRecommendation, BetSlip
 from src.storage import ParquetLake
 
 
@@ -162,11 +170,12 @@ def main(argv: list[str] | None = None, *, client: httpx.Client | None = None) -
             picks_url = extra_picks_webhook(args.discord_url)
             if picks_url:
                 post_picks(
-                    priced.slip,
+                    narrow_slip(priced.slip, _posted(priced.slip.bets)),
                     url=picks_url,
                     client=client,
                     pairs=priced.pairs,
                     simulations=priced.simulations,
+                    balance=_picks_balance(args.ledger, args.date),
                 )
         return 0
 
@@ -236,8 +245,35 @@ def _run_pretip(args: argparse.Namespace, lake: ParquetLake, client: httpx.Clien
             slate=priced.slate,
             pairs=priced.pairs,
             picks_url=extra_picks_webhook(args.discord_url),
+            picks_bets=_posted(result.unlocked),
+            balance=_picks_balance(args.ledger, args.date),
         )
     return 0
+
+
+def _posted(tickets: Sequence[BetRecommendation]) -> list[BetRecommendation]:
+    """The tickets the public picks channel may show: the posted market at the posted book."""
+    return [
+        ticket
+        for ticket in tickets
+        if ticket.market.value == POSTED_MARKET and ticket.book.casefold() == POSTED_BOOK
+    ]
+
+
+def _picks_balance(ledger: Path | None, day: date) -> float:
+    """The starting balance, compounded over posted picks settled before ``day``.
+
+    Each day returns its profit as a share of the bankroll it was sized on, so
+    the figure assumes every posted pick was placed at the suggested stake.
+    """
+    returns: dict[date, float] = {}
+    for row in _posted(Ledger(ledger).records()):
+        if PICKS_BALANCE_START <= row.target_date < day and row.pnl is not None:
+            returns[row.target_date] = returns.get(row.target_date, 0.0) + row.pnl / row.bankroll
+    balance = PICKS_START_BALANCE
+    for settled_day in sorted(returns):
+        balance *= 1.0 + returns[settled_day]
+    return balance
 
 
 def _cup_args(parser: argparse.ArgumentParser) -> None:

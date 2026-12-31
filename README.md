@@ -230,8 +230,10 @@ Run the schedule on one machine at a time so Discord gets one set of posts.
 
 ### Discord cards
 
-- **Private card.** One message with the bets (odds, book, dollar stake, EV, edge) and player projections for each game.
-- **Public picks card.** Stakes in units (`1u` = 1% of bankroll), no dollar amounts. Each pick shows the book price, up to two other prices, the unit size, a confidence tier, and EV. Each game shows tip time and simulated score.
+- **What the public picks channel gets.** Only game totals priced at FanDuel, set by `POSTED_BOOK` and `POSTED_MARKET` in `src/config.py`. Where FanDuel qualifies on a total, that offer is sized even if another book is better, so the post and the ledger match. The private model-output channel, `grade`, `report`, and the ledger keep every market and book.
+- **Picks balance.** The picks card shows a balance that starts at `PICKS_START_BALANCE` (`$100`) on `PICKS_BALANCE_START`, and a suggested stake per pick. It compounds the posted picks' settled results and assumes each was placed as suggested; it does not read any sportsbook account.
+- **Private card.** One message with the bets (odds, book, dollar stake, EV, edge) and the projected score of each game. Player stats are not posted.
+- **Public picks card.** Stakes in units (`1u` = 1% of bankroll), no dollar amounts. Each pick shows the FanDuel price, the unit size, a confidence tier, and EV. Each game shows tip time and simulated score.
 - Confidence follows edge: `High` at `>= 4.5%`, `Medium` at `>= 3.0%`, otherwise `Low`.
 - A late-scratch alert posts only new tickets, or selections whose EV rose by at least 3 points.
 - `grade` and `report` post to the private channel only.

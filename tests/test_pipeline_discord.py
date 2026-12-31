@@ -43,6 +43,7 @@ WEBHOOK = "https://discord.test/api/webhooks/1/abc"
 PICKS = "https://discord.test/api/webhooks/2/picks"
 GAME_ID = "0022400123"
 PICK_GAME = "0022400991"
+SCORE_LINE = "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)"
 
 
 def test_slip_and_ledger_embeds_post_without_a_socket(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,10 +183,7 @@ def test_slate_posts_every_bet_in_one_message_without_charts(
     for index in range(11):
         assert f"Player {index:02d} Over" in description
     assert "AWY@HME" not in description
-    assert _ten_player_block() in description
-    assert "Payton Pritchard" not in description
-    assert "Two Way" not in description
-    assert "PRA" in description
+    _assert_scores_without_players(description, games=1)
 
 
 def test_moneyline_slip_is_one_line_sorted_by_ev(
@@ -333,9 +331,10 @@ def test_public_picks_card_hides_the_bankroll_and_prices_in_units() -> None:
     assert featured["name"] == "DET @ ORL • 7:00 PM EST"
     assert featured["inline"] is False
     text = featured["value"]
-    assert "**Detroit Pistons +3.5 (-108 @ FanDuel, -112 BetMGM)**" in text
+    assert "**Detroit Pistons +3.5 (-108 @ FanDuel)**" in text
     for book in ("gtbets", "onexbet", "sport888", "betfair_ex_eu", "unibet_nl"):
         assert book not in text.casefold()
+    assert "BetMGM" not in text
     assert "**1.45u** • **Confidence:** High" in text
     assert "EV 5.00%" in text
     assert text.count("**Sim Proj:** DET 108.4 - ORL 110.1 | Total: 218.5") == 1
@@ -543,8 +542,7 @@ def test_private_slip_and_public_picks_stay_on_their_own_webhooks(
     assert "• DET@ORL | " in description
     assert " | Total " not in description
     assert "Spread ORL" not in description
-    assert _ten_player_block() in description
-    assert "Payton Pritchard" not in description
+    _assert_scores_without_players(description, games=1)
     public = json.loads(seen[1].content)
     posted = json.dumps(public)
     assert public["embeds"][0]["title"] == "NBA Model Picks — 2024-11-20"
@@ -667,9 +665,7 @@ def test_zero_bet_slate_posts_one_line_and_keeps_picks_silent(
     assert "NBA Model Picks" not in description
     assert len(description) <= 4096
     assert _measure(body["embeds"]) <= 6000
-    assert _ten_player_block() in description
-    assert "Payton Pritchard" not in description
-    assert "Two Way" not in description
+    _assert_scores_without_players(description, games=1)
     assert "Spread BOS" not in description
 
 
@@ -702,29 +698,11 @@ def test_empty_slate_is_one_message_even_with_many_games(monkeypatch: pytest.Mon
     assert all(len(embed["description"]) <= 4096 for embed in embeds)
     assert _measure(embeds) <= 6000
     assert description.count("**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)") == 11
-    assert _ten_player_block() not in description
-    # Percentile bands lengthen each line, so eleven games keep two per team.
-    pair = "\n".join(
-        (
-            "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)",
-            _player_line("Joel Embiid", 28.0, 22, 34, 10.0, 8, 12, 4.0, 2, 6),
-            _player_line("Tyrese Maxey", 24.0, 18, 30, 4.0, 2, 6, 6.0, 4, 8),
-            _player_line("Jayson Tatum", 22.4, 18, 27, 6.1, 4, 8, 4.8, 3, 6),
-            _player_line("Jaylen Brown", 20.0, 16, 24, 5.0, 3, 7, 3.0, 2, 4),
-        )
-    )
-    assert pair in description
-    assert f"{pair}\n\n**PHI @ BOS**" in description
-    assert description.count("`Jaylen Brown`") == 11
-    assert "Paul George" not in description
-    assert "Jrue Holiday" not in description
-    assert "Al Horford" not in description
-    assert "Andre Drummond" not in description
-    assert "PRA" in description
+    _assert_scores_without_players(description, games=11)
     assert "Spread " not in description
 
 
-def test_seven_games_keep_four_per_team_in_one_post(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_seven_games_stay_in_one_post(monkeypatch: pytest.MonkeyPatch) -> None:
     _refuse_sockets(monkeypatch)
     _clear_env(monkeypatch)
     slate, simulations, pairs = _projected_slate(games=7)
@@ -740,15 +718,8 @@ def test_seven_games_keep_four_per_team_in_one_post(monkeypatch: pytest.MonkeyPa
     body = json.loads(seen[0].content)
     assert body["files"] == []
     embeds = body["embeds"]
-    assert len(embeds) >= 2
     text = "\n".join(embed["description"] for embed in embeds)
-    assert _eight_player_block() in text
-    assert text.count("`Jrue Holiday`") == 7
-    assert text.count("`Kelly Oubre`") == 7
-    assert "Al Horford" not in text
-    assert "Andre Drummond" not in text
-    assert "Payton Pritchard" not in text
-    assert "Two Way" not in text
+    _assert_scores_without_players(text, games=7)
     assert all(len(embed["description"]) <= 4096 for embed in embeds)
     assert _measure(embeds) <= 6000
 
@@ -817,7 +788,7 @@ def test_chart_files_are_not_uploaded_with_the_slate(
     description = body["embeds"][0]["description"]
     assert len(description) <= 4096
     assert description.startswith("No +EV bets found.")
-    assert _player_line("Jayson Tatum", 22.4, 18, 27, 6.1, 4, 8, 4.8, 3, 6) in description
+    _assert_scores_without_players(description, games=1)
     assert " | Total " not in description
 
 
@@ -880,8 +851,8 @@ def test_pretip_alert_posts_only_the_new_bet_and_the_scratched_game(
     afternoon = json.loads(seen[0].content)["embeds"][0]
     assert afternoon["title"] == "NBA Model Output — 2024-11-20"
     assert "Already Posted" in afternoon["description"]
-    assert "Jayson Tatum" in afternoon["description"]
-    assert "Starter 1" in afternoon["description"]
+    assert afternoon["description"].count(SCORE_LINE) == 2
+    assert "Jayson Tatum" not in afternoon["description"]
     alert = json.loads(seen[1].content)
     picks = json.loads(seen[2].content)
     title = f"Late Scratch Alert (Jalen Brunson OUT) — {TIP.isoformat()}"
@@ -890,8 +861,8 @@ def test_pretip_alert_posts_only_the_new_bet_and_the_scratched_game(
     description = alert["embeds"][0]["description"]
     assert description.startswith("**Bets: 1 |")
     assert "New Wing" in description
-    assert "Starter 1" in description
-    assert _player_line("Starter 1", 22.4, 18, 27, 6.1, 4, 8, 4.8, 3, 6) in description
+    assert description.count(SCORE_LINE) == 1
+    assert "Starter 1" not in description
     assert "Already Posted" not in description
     assert "Jayson Tatum" not in description
     card = json.dumps(picks)
@@ -899,6 +870,28 @@ def test_pretip_alert_posts_only_the_new_bet_and_the_scratched_game(
     assert "Already Posted" not in card
     assert "Jayson Tatum" not in card
     assert "Picks: 1 |" in picks["embeds"][0]["description"]
+
+
+def test_pretip_alert_sends_every_book_privately_and_only_picks_bets_publicly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _refuse_sockets(monkeypatch)
+    _clear_env(monkeypatch)
+    slip = _slip(2)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        post_pretip_alert(
+            slip, slip.bets, [GAME_ID], notice="Jalen Brunson OUT", url=WEBHOOK, client=client, picks_url=PICKS, picks_bets=[]
+        )
+    assert [str(request.url) for request in seen] == [WEBHOOK]
+    description = json.loads(seen[0].content)["embeds"][0]["description"]
+    assert "Player 00" in description
+    assert "Player 01" in description
 
 
 def test_rotation_percentiles_bracket_each_average() -> None:
@@ -916,60 +909,7 @@ def test_rotation_percentiles_bracket_each_average() -> None:
             assert low <= average <= high
 
 
-def test_model_output_formats_stored_percentiles_and_skips_a_missing_band(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _refuse_sockets(monkeypatch)
-    _clear_env(monkeypatch)
-    home_id = 1610612738
-    stored = _distribution(
-        1,
-        home_id,
-        "Jalen Brunson",
-        36.0,
-        26.4,
-        18.0,
-        30.0,
-        3.5,
-        2.0,
-        5.0,
-        7.2,
-        5.0,
-        9.0,
-    ).model_copy(update={"pts_p25": 21.0, "pts_p75": 32.0})
-    legacy = PlayerStatDistribution(
-        player_id=2,
-        team_id=home_id,
-        player_name="Legacy Guard",
-        points=_median_only(10.0),
-        rebounds=_median_only(4.0),
-        assists=_median_only(3.0),
-        fg3m=_median_only(1.0),
-        pra=_median_only(17.0),
-        minutes=_median_only(30.0),
-    )
-    assert stored.pts_p25 is not None and stored.pts_p75 is not None
-    assert stored.pts_p25 <= stored.points.mean <= stored.pts_p75
-    slate, simulations, pairs = _projected_slate()
-    game_id = next(iter(simulations.games))
-    simulations.games[game_id] = simulations.games[game_id].model_copy(update={"players": [stored, legacy]})
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(204)
-
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        post_slip(_empty_slip(), url=WEBHOOK, client=client, simulations=simulations, slate=slate, pairs=pairs)
-    description = json.loads(seen[0].content)["embeds"][0]["description"]
-    assert "`Jalen Brunson` 26.4p (21\u201332) / 3.5r (2\u20135) / 7.2a (5\u20139) / 2.0 3m (1\u20133) (**37.1 PRA** (25\u201344))" in description
-    assert "(18\u201330)" not in description
-    assert "`Legacy Guard` 10.0p / 4.0r / 3.0a / 1.0 3m (**17.0 PRA**)" in description
-
-
-def test_model_output_prints_monte_carlo_percentiles(monkeypatch: pytest.MonkeyPatch) -> None:
-    _refuse_sockets(monkeypatch)
-    _clear_env(monkeypatch)
+def test_player_distributions_keep_monte_carlo_percentiles() -> None:
     import numpy as np
 
     from src.simulation.distributions import player_distributions
@@ -997,91 +937,6 @@ def test_model_output_prints_monte_carlo_percentiles(monkeypatch: pytest.MonkeyP
     assert player.pra_p75 == pytest.approx(float(np.percentile(pra, 75)))
     assert player.pts_p25 <= player.points.mean <= player.pts_p75
     assert player.pra_p25 <= player.pra.mean <= player.pra_p75
-    slate, simulations, pairs = _projected_slate()
-    game_id = next(iter(simulations.games))
-    simulations.games[game_id] = simulations.games[game_id].model_copy(update={"players": [player]})
-    seen: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(204)
-
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        post_slip(_empty_slip(), url=WEBHOOK, client=client, simulations=simulations, slate=slate, pairs=pairs)
-    description = json.loads(seen[0].content)["embeds"][0]["description"]
-    assert (
-        f"`Monte Carlo` {player.points.mean:.1f}p ({int(round(player.pts_p25))}\u2013{int(round(player.pts_p75))}) / "
-        f"{player.rebounds.mean:.1f}r ({int(round(player.reb_p25))}\u2013{int(round(player.reb_p75))}) / "
-        f"{player.assists.mean:.1f}a ({int(round(player.ast_p25))}\u2013{int(round(player.ast_p75))}) / "
-        f"{player.fg3m.mean:.1f} 3m ({int(round(player.threes_p25))}\u2013{int(round(player.threes_p75))}) "
-        f"(**{player.pra.mean:.1f} PRA** ({int(round(player.pra_p25))}\u2013{int(round(player.pra_p75))}))"
-    ) in description
-
-
-def _median_only(mean: float) -> StatSummary:
-    return StatSummary(mean=mean, quantiles=QuantileSet(q=[0.5], value=[mean]))
-
-
-def _eight_player_block() -> str:
-    """Away four, then home four. Seven games still fit this rotation in one post."""
-    return "\n".join(
-        (
-            "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)",
-            _player_line("Joel Embiid", 28.0, 22, 34, 10.0, 8, 12, 4.0, 2, 6),
-            _player_line("Tyrese Maxey", 24.0, 18, 30, 4.0, 2, 6, 6.0, 4, 8),
-            _player_line("Paul George", 18.0, 14, 22, 5.0, 3, 7, 4.0, 2, 6),
-            _player_line("Kelly Oubre", 14.0, 10, 18, 5.0, 3, 7, 1.0, 0, 2),
-            _player_line("Jayson Tatum", 22.4, 18, 27, 6.1, 4, 8, 4.8, 3, 6),
-            _player_line("Jaylen Brown", 20.0, 16, 24, 5.0, 3, 7, 3.0, 2, 4),
-            _player_line("Derrick White", 15.0, 11, 19, 4.0, 3, 5, 5.0, 3, 7),
-            _player_line("Jrue Holiday", 12.0, 8, 16, 5.0, 3, 7, 4.0, 2, 6),
-        )
-    )
-
-
-def _ten_player_block() -> str:
-    """Away five, then home five, at 15 minutes or more, highest PRA first."""
-    return "\n".join(
-        (
-            "**PHI @ BOS** (`109.0 - 115.5` | Tot `224.5`)",
-            _player_line("Joel Embiid", 28.0, 22, 34, 10.0, 8, 12, 4.0, 2, 6),
-            _player_line("Tyrese Maxey", 24.0, 18, 30, 4.0, 2, 6, 6.0, 4, 8),
-            _player_line("Paul George", 18.0, 14, 22, 5.0, 3, 7, 4.0, 2, 6),
-            _player_line("Kelly Oubre", 14.0, 10, 18, 5.0, 3, 7, 1.0, 0, 2),
-            _player_line("Andre Drummond", 8.0, 4, 12, 8.0, 6, 10, 1.0, 0, 2),
-            _player_line("Jayson Tatum", 22.4, 18, 27, 6.1, 4, 8, 4.8, 3, 6),
-            _player_line("Jaylen Brown", 20.0, 16, 24, 5.0, 3, 7, 3.0, 2, 4),
-            _player_line("Derrick White", 15.0, 11, 19, 4.0, 3, 5, 5.0, 3, 7),
-            _player_line("Jrue Holiday", 12.0, 8, 16, 5.0, 3, 7, 4.0, 2, 6),
-            _player_line("Al Horford", 9.0, 6, 12, 7.0, 5, 9, 2.0, 1, 3),
-        )
-    )
-
-
-def _player_line(
-    name: str,
-    points: float,
-    points_lo: float,
-    points_hi: float,
-    rebounds: float,
-    rebounds_lo: float,
-    rebounds_hi: float,
-    assists: float,
-    assists_lo: float,
-    assists_hi: float,
-) -> str:
-    """The model-output line: average and the integer 25th–75th band."""
-    pra = points + rebounds + assists
-    pra_lo = points_lo + rebounds_lo + assists_lo
-    pra_hi = points_hi + rebounds_hi + assists_hi
-    return (
-        f"`{name}` "
-        f"{points:.1f}p ({int(round(points_lo))}\u2013{int(round(points_hi))}) / "
-        f"{rebounds:.1f}r ({int(round(rebounds_lo))}\u2013{int(round(rebounds_hi))}) / "
-        f"{assists:.1f}a ({int(round(assists_lo))}\u2013{int(round(assists_hi))}) / "
-        f"2.0 3m (1\u20133) "
-        f"(**{pra:.1f} PRA** ({int(round(pra_lo))}\u2013{int(round(pra_hi))}))"
-    )
 
 
 def _measure(embeds: list[dict]) -> int:
@@ -1569,3 +1424,10 @@ def _refuse_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("discord test must not open a socket")
 
     monkeypatch.setattr(socket, "create_connection", refuse)
+
+
+def _assert_scores_without_players(text: str, *, games: int) -> None:
+    """Each game is its score line only: no player names and no stat lines."""
+    assert text.count(SCORE_LINE) == games
+    for fragment in ("Jayson Tatum", "Joel Embiid", "PRA", " 3m"):
+        assert fragment not in text

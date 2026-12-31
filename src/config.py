@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +13,15 @@ DUCKDB_PATH = DATA_DIR / "nba.duckdb"
 LEDGER_DIR = DATA_DIR / "ledger"
 REPORTS_DIR = DATA_DIR / "reports"
 INJURIES_DIR = DATA_DIR / "injuries"
+
+# The public picks channel posts only these tickets. The model-output channel and
+# the ledger keep every market and book.
+POSTED_BOOK = "fanduel"
+POSTED_MARKET = "totals"
+# Running balance shown on the picks channel. Suggested stakes are sized from it,
+# and it moves with the posted picks settled on or after the start date.
+PICKS_START_BALANCE = 100.0
+PICKS_BALANCE_START = date(2026, 12, 31)
 
 # NBA Stats / data.nba endpoints are sensitive to burst traffic.
 DEFAULT_REQUESTS_PER_SECOND = 1.5

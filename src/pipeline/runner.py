@@ -15,7 +15,7 @@ from pathlib import Path
 
 import polars as pl
 
-from src.config import PROJECT_ROOT
+from src.config import POSTED_BOOK, POSTED_MARKET, PROJECT_ROOT
 from src.features import build_matchup_vectors
 from src.features.io import scan_history, scan_slate
 from src.features.rosters import load_rosters
@@ -132,7 +132,7 @@ def run_slate(
         target_date=target_date,
         now=clock,
     )
-    slip = size_book(book, bankroll=bankroll, config=config)
+    slip = size_book(_prefer_posted_book(book), bankroll=bankroll, config=config)
     if ledger is not None:
         slip = apply_open_exposure(slip, ledger=ledger)
     return SlateRun(
@@ -142,6 +142,27 @@ def run_slate(
         slate=matchup,
         pairs=tuple(pairs),
     )
+
+
+def _prefer_posted_book(book: EdgeBook) -> EdgeBook:
+    """Where the posted book qualifies on a game total, size that offer only.
+
+    This keeps the posted ticket and the recorded ticket the same, even when
+    another book had a better price. Games it does not qualify on are unchanged.
+    """
+    preferred = {
+        edge.game_id
+        for edge in book.edges
+        if edge.market.value == POSTED_MARKET and edge.book.casefold() == POSTED_BOOK
+    }
+    edges = [
+        edge
+        for edge in book.edges
+        if edge.market.value != POSTED_MARKET
+        or edge.game_id not in preferred
+        or edge.book.casefold() == POSTED_BOOK
+    ]
+    return book.model_copy(update={"edges": edges})
 
 
 def _matchup(

@@ -3,15 +3,16 @@
 ``DISCORD_WEBHOOK_URL`` is the default POST. ``DISCORD_BOT_TOKEN`` together
 with ``DISCORD_CHANNEL_ID`` posts to the channel messages endpoint instead.
 ``DISCORD_WEBHOOK_URL`` gets one message: the recommended bets, then each
-simulated game with five players per team (points, rebounds, assists, threes,
-and PRA). Each counting stat prints its mean and the integer 25th–75th
-percentile band when that band is on the player record. Those games are
+simulated game's projected score. Player stats are not posted. Games are
 packed into as many embeds as the message needs.
 Each description stays at or under 3,900 characters and the message stays at
-or under 5,850. A slate that still does not fit shortens the rotation, first
-to four per team. The post is never split into a second message. A slate with
-no games is one plain-text line. Chart PNGs stay on disk. HTTP 429 waits
-``retry_after`` seconds, then tries again.
+or under 5,850. A slate that still does not fit drops games from the end.
+The post is never split into a second message. A slate with no games is one
+plain-text line. Chart PNGs stay on disk. HTTP 429 waits ``retry_after``
+seconds, then tries again.
+
+The CLI gives the model-output message every ticket, and gives the picks card
+FanDuel game totals only.
 
 ``DISCORD_PICKS_WEBHOOK_URL`` is optional. ``run --discord`` posts the
 unit-sized member card there only when that URL is set, differs from
@@ -20,8 +21,8 @@ unit-sized member card there only when that URL is set, differs from
 Discord's 25-field cap.
 
 A pre-tip scratch does not post that slate again. ``post_pretip_alert``
-sends only the unlocked tickets, and the model-output message keeps the PRA
-block for the scratched matchup. The embed title is
+sends only the unlocked tickets, and the model-output message keeps the score
+for the scratched matchup. The embed title is
 ``Late Scratch Alert ({player} OUT) — {date}``.
 """
 
@@ -41,7 +42,6 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from src.features.schema import MatchupSlate
-from src.markets.config import ONTARIO_BOOKS
 from src.markets.schema import MarketKey, MarketPair, Side
 from src.pipeline.boxscore import (
     DISPLAY_MINUTES,
@@ -66,8 +66,6 @@ _MAX_CHARS = 6000
 # the 4,096 description cap. 5,850 leaves room under the 6,000 message cap.
 _OUTPUT_DESC_BUDGET = 3900
 _OUTPUT_MESSAGE_BUDGET = 5850
-_OUTPUT_MINUTES = 15.0
-_OUTPUT_LIMITS = (5, 4, 3, 2, 1)
 _MAX_FIELD = 1024
 _MAX_FILES = 10
 _NAME_WIDTH = 22
@@ -81,7 +79,6 @@ _EASTERN = ZoneInfo("America/New_York")
 _LINE_ATOL = 1e-6
 _HIGH_EDGE = 0.045
 _MEDIUM_EDGE = 0.03
-_ONTARIO_BOOKS = {book.casefold() for book in ONTARIO_BOOKS}
 
 
 class DiscordError(RuntimeError):
@@ -167,17 +164,14 @@ def post_slip(
     notice: str | None = None,
     game_ids: Sequence[str] | None = None,
 ) -> httpx.Response:
-    """POST one model-output message: recommended bets, then player lines.
+    """POST one model-output message: recommended bets, then projected scores.
 
     ``files`` is accepted and ignored, so chart PNGs are never uploaded.
     The body is one JSON payload, ``NBA Model Output — {date}``, with as
-    many embeds as the slate needs. Each team shows five players at 15
-    minutes or more, highest PRA first, away then home. A slate that would
-    pass 5,850 characters shortens that list, starting at four per team.
-    A slate with no games is one plain-text line. The post is a single message.
-    ``notice`` titles a pre-tip scratch update
+    many embeds as the slate needs. A slate with no games is one plain-text
+    line. ``notice`` titles a pre-tip scratch update
     ``Late Scratch Alert ({notice}) — {date}``, for example
-    ``Jalen Brunson OUT``. ``game_ids`` keeps the PRA block to those matchups.
+    ``Jalen Brunson OUT``. ``game_ids`` keeps the scores to those matchups.
     """
     del files
     payload = _model_output_payload(
@@ -273,12 +267,14 @@ def post_pretip_alert(
     slate: MatchupSlate | None = None,
     pairs: Sequence[MarketPair] = (),
     picks_url: str | None = None,
+    picks_bets: Sequence[BetRecommendation] | None = None,
+    balance: float | None = None,
 ) -> httpx.Response | None:
     """POST the late-scratch delta. An empty ``unlocked`` list sends nothing.
 
-    The model-output webhook gets the new tickets and the PRA block for
+    The model-output webhook gets the new tickets and the score for
     ``affected_games`` only. The picks webhook, when ``picks_url`` is set,
-    gets those same tickets and no other game.
+    gets ``picks_bets``, or those same tickets when it is not given.
     """
     if not unlocked:
         return None
@@ -297,12 +293,13 @@ def post_pretip_alert(
     )
     if picks_url:
         post_picks(
-            posted,
+            posted if picks_bets is None else narrow_slip(slip, picks_bets),
             url=picks_url,
             client=client,
             pairs=pairs,
             simulations=limited_sims,
             notice=notice,
+            balance=balance,
         )
     return response
 
@@ -313,18 +310,22 @@ def picks_embeds(
     pairs: Sequence[MarketPair] = (),
     simulations: SlateSimulation | None = None,
     notice: str | None = None,
+    balance: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Member card. Stakes are units (1u = 1% of bankroll), not dollars.
+    """Member card. Stakes are units (1u = 1% of bankroll).
+
+    With ``balance``, the card also shows it and a suggested dollar stake per
+    pick. The model's own bankroll is never shown.
 
     One field is one game: the matchup, the sim score once, then a bullet per
-    pick with the best book and the next-best prices. A game that does not fit
+    pick with its book and price. A game that does not fit
     in 1,024 characters continues in the next field. A message that does not
     fit in 6,000 characters continues in the next embed.
     """
     cards = _game_cards(pairs, simulations)
-    fields = _slate_fields(slip, cards, pairs)
+    fields = _slate_fields(slip, cards, pairs, balance)
     title = _picks_title(slip, notice)
-    summary = _picks_summary(slip)
+    summary = _picks_summary(slip, balance)
     chunks = _chunk_picks(title, summary, fields)
     total = len(chunks)
     embeds: list[dict[str, Any]] = []
@@ -342,6 +343,7 @@ def post_picks(
     pairs: Sequence[MarketPair] = (),
     simulations: SlateSimulation | None = None,
     notice: str | None = None,
+    balance: float | None = None,
 ) -> httpx.Response | None:
     """POST the member card. Charts and the ledger stay on the tracking route.
 
@@ -351,7 +353,7 @@ def post_picks(
     """
     if not slip.bets:
         return None
-    embeds = picks_embeds(slip, pairs=pairs, simulations=simulations, notice=notice)
+    embeds = picks_embeds(slip, pairs=pairs, simulations=simulations, notice=notice, balance=balance)
     if not embeds:
         raise DiscordError("nothing to post")
     target = (url or picks_webhook() or "").strip()
@@ -426,7 +428,7 @@ def _model_output_payload(
 ) -> dict[str, Any]:
     """One message when games are scheduled, otherwise one plain-text line.
 
-    ``game_ids`` drops every other matchup before the PRA blocks are built.
+    ``game_ids`` drops every other matchup before the score lines are built.
     A scratch notice that still has bets posts those bets even when the
     remaining slate has no simulated game.
     """
@@ -539,18 +541,13 @@ def _model_output_embeds(
     pairs: Sequence[MarketPair],
     notice: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Bets, then each game. Shorten the rotation until one message can hold it."""
+    """Bets, then each game's projected score, in one message."""
     day = _output_day(slip, simulations, slate)
     title = _scratch_title(day, notice) if notice else f"NBA Model Output — {day}"
     bets = _bets_block(slip, pairs=pairs, slate=slate)
     if simulations is None or not simulations.games:
         return [_output_embed(title, _clip_lines(bets, _OUTPUT_DESC_BUDGET))]
-    for limit in _OUTPUT_LIMITS:
-        blocks = _game_blocks(simulations, pairs=pairs, slate=slate, limit=limit)
-        packed = _pack_output(title, bets, blocks)
-        if packed is not None:
-            return packed
-    blocks = _game_blocks(simulations, pairs=pairs, slate=slate, limit=1)
+    blocks = _game_blocks(simulations, pairs=pairs, slate=slate)
     packed = _pack_output(title, bets, blocks, allow_drop=True)
     if packed is not None:
         return packed
@@ -562,26 +559,13 @@ def _game_blocks(
     *,
     pairs: Sequence[MarketPair],
     slate: MatchupSlate | None,
-    limit: int,
 ) -> list[str]:
-    """One block per game: the score header, away players, then home players."""
-    boxes = {box.game_id: box for box in game_boxes(simulations, slate, pairs)}
+    """One projected score line per game."""
     matchups = _slate_matchups(pairs, slate)
     blocks: list[str] = []
     for game_id in sorted(simulations.games):
-        game = simulations.games[game_id]
-        box = boxes.get(game_id)
-        if box is None:
-            continue
-        key = _game_key(game_id) or game_id
-        away, home = matchups.get(key, ("AWY", "HME"))
-        lines = [_matchup_header(game, away, home)]
-        for side in (box.away, box.home):
-            lines.extend(
-                _player_stat_line(player)
-                for player in _rotation_by_pra(side.players, limit, minutes=_OUTPUT_MINUTES)
-            )
-        blocks.append("\n".join(lines))
+        away, home = matchups.get(_game_key(game_id) or game_id, ("AWY", "HME"))
+        blocks.append(_matchup_header(simulations.games[game_id], away, home))
     return blocks
 
 
@@ -592,7 +576,7 @@ def _pack_output(
     *,
     allow_drop: bool = False,
 ) -> list[dict[str, Any]] | None:
-    """Split whole games across embeds. ``None`` means this rotation does not fit."""
+    """Split whole games across embeds. ``None`` means they do not fit."""
     lead = bets if len(bets) <= _OUTPUT_DESC_BUDGET else _clip_lines(bets, _OUTPUT_DESC_BUDGET)
     kept = list(blocks)
     if allow_drop:
@@ -647,63 +631,6 @@ def _matchup_header(game: GameSimulation, away: str, home: str) -> str:
     home_score = f"{game.home_total.mean:.1f}"
     total = f"{game.total.mean:.1f}"
     return f"**{away} @ {home}** (`{away_score} - {home_score}` | Tot `{total}`)"
-
-
-def _rotation_by_pra(
-    players: Sequence[PlayerAverage],
-    limit: int,
-    *,
-    minutes: float = DISPLAY_MINUTES,
-) -> tuple[PlayerAverage, ...]:
-    """Players at ``minutes`` or more, highest PRA first, clipped to ``limit``."""
-    kept = [player for player in players if player.minutes + 1e-9 >= minutes]
-    kept.sort(key=lambda player: (-player.pra, -player.points, player.player_name.casefold(), player.player_id))
-    return tuple(kept[:limit])
-
-
-def _player_stat_line(player: PlayerAverage) -> str:
-    """Mean and, when present, the integer-rounded 25th–75th band.
-
-    A legacy player with no ``p25``/``p75`` fields keeps the average-only line.
-    """
-    points_lo, points_hi = _ends(player, (("pts_p25", "pts_p75"), ("points_p25", "points_p75")))
-    rebounds_lo, rebounds_hi = _ends(player, (("reb_p25", "reb_p75"), ("rebounds_p25", "rebounds_p75")))
-    assists_lo, assists_hi = _ends(player, (("ast_p25", "ast_p75"), ("assists_p25", "assists_p75")))
-    threes_lo, threes_hi = _ends(player, (("threes_p25", "threes_p75"), ("fg3m_p25", "fg3m_p75")))
-    pra_lo, pra_hi = _ends(player, (("pra_p25", "pra_p75"),))
-    return (
-        f"`{player.player_name}` "
-        f"{player.points:.1f}p{_iqr(points_lo, points_hi)} / "
-        f"{player.rebounds:.1f}r{_iqr(rebounds_lo, rebounds_hi)} / "
-        f"{player.assists:.1f}a{_iqr(assists_lo, assists_hi)} / "
-        f"{player.fg3m:.1f} 3m{_iqr(threes_lo, threes_hi)} "
-        f"(**{player.pra:.1f} PRA**{_iqr(pra_lo, pra_hi)})"
-    )
-
-
-def _ends(player: object, pairs: tuple[tuple[str, str], ...]) -> tuple[float | None, float | None]:
-    """First complete percentile pair on ``player``. Missing fields stay blank."""
-    for low_name, high_name in pairs:
-        low = _number(getattr(player, low_name, None))
-        high = _number(getattr(player, high_name, None))
-        if low is not None and high is not None:
-            return low, high
-    return None, None
-
-
-def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    if not math.isfinite(number):
-        return None
-    return number
-
-
-def _iqr(low: float | None, high: float | None) -> str:
-    if low is None or high is None:
-        return ""
-    return f" ({int(round(low))}\u2013{int(round(high))})"
 
 
 def _bets_block(
@@ -1234,13 +1161,17 @@ def _picks_title(slip: BetSlip, notice: str | None = None) -> str:
     return f"NBA Model Picks — {day}"
 
 
-def _picks_summary(slip: BetSlip) -> str:
+def _picks_summary(slip: BetSlip, balance: float | None = None) -> str:
     exposure = slip.slate_stake_pct * 100.0
     expected = slip.expected_profit / slip.bankroll * 100.0
-    return (
+    summary = (
         f"Picks: {len(slip.bets)} | Total Exposure: {exposure:.2f}u | "
         f"Expected Value: {expected:+.2f}u"
     )
+    if balance is None:
+        return summary
+    suggested = sum(round(bet.stake_pct * balance, 2) for bet in slip.bets)
+    return f"**Balance: {_dollars(balance)}** | Suggested today: {_dollars(suggested)}\n{summary}"
 
 
 def _picks_embed(title: str, description: str, fields: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1332,6 +1263,7 @@ def _slate_fields(
     slip: BetSlip,
     cards: dict[str, _GameCard],
     pairs: Sequence[MarketPair],
+    balance: float | None = None,
 ) -> list[dict[str, Any]]:
     order: list[str] = []
     grouped: dict[str, list[BetRecommendation]] = {}
@@ -1341,7 +1273,7 @@ def _slate_fields(
             order.append(bet.game_id)
     fields: list[dict[str, Any]] = []
     for game_id in order:
-        fields.extend(_game_fields(grouped[game_id], cards.get(game_id, _GameCard()), pairs))
+        fields.extend(_game_fields(grouped[game_id], cards.get(game_id, _GameCard()), pairs, balance))
     return fields
 
 
@@ -1349,10 +1281,11 @@ def _game_fields(
     bets: Sequence[BetRecommendation],
     card: _GameCard,
     pairs: Sequence[MarketPair],
+    balance: float | None = None,
 ) -> list[dict[str, Any]]:
     name = _matchup_label(bets[0], card)
     header = _sim_proj(card)
-    bullets = [_pick_bullet(bet, card, pairs) for bet in bets]
+    bullets = [_pick_bullet(bet, card, pairs, balance) for bet in bets]
     chunks: list[list[str]] = []
     current: list[str] = []
     for bullet in bullets:
@@ -1380,22 +1313,25 @@ def _block_text(header: str | None, bullets: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
-def _pick_bullet(bet: BetRecommendation, card: _GameCard, pairs: Sequence[MarketPair]) -> str:
+def _pick_bullet(
+    bet: BetRecommendation,
+    card: _GameCard,
+    pairs: Sequence[MarketPair],
+    balance: float | None = None,
+) -> str:
     american = _format_american(_book_american(bet, pairs))
     pick = _pick_text(bet, card, _price_label(bet, american, pairs))
+    stake = _units(bet.stake_pct)
+    if balance is not None:
+        stake = f"Bet {_dollars(bet.stake_pct * balance)} ({stake})"
     return (
-        f"• **{pick}** — **{_units(bet.stake_pct)}** • "
+        f"• **{pick}** — **{stake}** • "
         f"**Confidence:** {_confidence(bet.edge)} • EV {_pct(bet.ev)}"
     )
 
 
 def _price_label(bet: BetRecommendation, american: str, pairs: Sequence[MarketPair]) -> str:
     books = f"{american} @ {_book_name(bet.book)}"
-    runners = [
-        f"{_format_american(price)} {_book_name(book)}" for book, price in _runner_ups(bet, pairs)
-    ]
-    if runners:
-        books = f"{books}, {', '.join(runners)}"
     return f"({books})"
 
 
@@ -1440,35 +1376,6 @@ def _sim_proj(card: _GameCard) -> str | None:
         f"{away} {card.away_score:.1f} - {home} {card.home_score:.1f} | "
         f"Total: {card.total_score:.1f}"
     )
-
-
-def _runner_ups(
-    bet: BetRecommendation,
-    pairs: Sequence[MarketPair],
-    *,
-    limit: int = 2,
-) -> list[tuple[str, int]]:
-    """Other books on this contract, best decimal price first."""
-    found: list[tuple[str, int, float]] = []
-    subject = _subject_key(bet.subject)
-    for pair in pairs:
-        if pair.book.casefold() not in _ONTARIO_BOOKS:
-            continue
-        if pair.game_id != bet.game_id or pair.book.casefold() == bet.book.casefold():
-            continue
-        if pair.market != bet.market or _subject_key(pair.subject) != subject:
-            continue
-        for outcome in pair.outcomes:
-            if outcome.side != bet.side or not _line_eq(outcome.line, bet.line):
-                continue
-            american = outcome.american
-            if american is None:
-                american = _american_from_decimal(outcome.decimal)
-            if american is None:
-                continue
-            found.append((pair.book, american, outcome.decimal))
-    found.sort(key=lambda item: item[2], reverse=True)
-    return [(book, american) for book, american, _decimal in found[:limit]]
 
 
 def _book_american(bet: BetRecommendation, pairs: Sequence[MarketPair]) -> int | None:

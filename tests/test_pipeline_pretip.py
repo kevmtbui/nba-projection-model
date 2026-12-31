@@ -267,6 +267,7 @@ def test_pretip_cli_skips_discord_unless_a_new_bet_is_unlocked(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("src.pipeline.cli._posted", list)  # routing only
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("DISCORD_PICKS_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
@@ -332,6 +333,7 @@ def test_pretip_check_discord_alert_is_only_the_new_bets_and_scratched_game(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("src.pipeline.cli._posted", list)  # routing only
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
     monkeypatch.delenv("DISCORD_CHANNEL_ID", raising=False)
@@ -416,7 +418,7 @@ def test_pretip_check_discord_alert_is_only_the_new_bets_and_scratched_game(
     description = model["embeds"][0]["description"]
     posted = json.dumps(picks)
     assert description.startswith("**Bets: 2 |")
-    for name in ("Jump Wing", "New Wing", "Scratch Teammate"):
+    for name in ("Jump Wing", "New Wing"):
         assert name in description
     for name in ("Old Star", "Flat Wing", "Alt Wing", "Other Star"):
         assert name not in description
