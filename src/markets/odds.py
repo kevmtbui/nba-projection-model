@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,7 @@ from src.markets.config import (
     FEATURED_MARKETS,
     LINE_ATOL,
     MARKET_ALIASES,
+    ODDS_API_BACKUP_KEY_ENV,
     ODDS_API_BASE_URL,
     ODDS_API_KEY_ENV,
     ODDS_API_REGIONS,
@@ -47,6 +49,8 @@ from src.markets.schema import (
 _TIMEOUT_RETRIES = 2
 _TIMEOUT_BACKOFF_SECONDS = 0.25
 _RETRYABLE_TIMEOUTS = (httpx.ReadTimeout, httpx.ConnectTimeout)
+# The API answers 401 for a bad key or spent quota, and 429 when throttled.
+_KEY_REJECTED = (401, 429)
 
 
 @dataclass(frozen=True)
@@ -179,6 +183,9 @@ class OddsClient:
         client: httpx.Client | None = None,
     ) -> None:
         self.api_key = _api_key(api_key)
+        # A key passed by the caller is used alone. Keys from the environment get the backup.
+        backup = os.environ.get(ODDS_API_BACKUP_KEY_ENV, "").strip() if api_key is None else ""
+        self._backup_key = backup if backup != self.api_key else ""
         self.base_url = base_url.rstrip("/")
         if client is None:
             self._client = httpx.Client(base_url=self.base_url, timeout=timeout)
@@ -234,15 +241,18 @@ class OddsClient:
         fmt = OddsFormat(odds_format)
         if not markets:
             raise ValueError("at least one market is required")
-        response = self._get_with_retries(
-            path,
-            params={
-                "apiKey": self.api_key,
-                "regions": regions,
-                "markets": ",".join(markets),
-                "oddsFormat": fmt.value,
-            },
-        )
+        params = {
+            "apiKey": self.api_key,
+            "regions": regions,
+            "markets": ",".join(markets),
+            "oddsFormat": fmt.value,
+        }
+        response = self._get_with_retries(path, params=params)
+        if response.status_code in _KEY_REJECTED and self._backup_key:
+            print(f"Odds API key rejected ({response.status_code}); using the backup key.", file=sys.stderr)
+            # Stay on the backup for the rest of this client's requests.
+            self.api_key, self._backup_key = self._backup_key, ""
+            response = self._get_with_retries(path, params={**params, "apiKey": self.api_key})
         response.raise_for_status()
         return parse_snapshot(response.json(), odds_format=fmt)
 

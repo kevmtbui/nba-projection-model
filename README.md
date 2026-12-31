@@ -118,6 +118,7 @@ Environment variables are read at call time. The scheduled scripts load them fro
 | Variable | Use |
 | --- | --- |
 | `ODDS_API_KEY` | Live `run` and closing snapshots. |
+| `ODDS_API_KEY_BACKUP` | Optional. Used when the main key is rejected (401 or 429). |
 | `DISCORD_WEBHOOK_URL` | Private tracking channel for `run`, `pretip-check`, `grade`, and `report` with `--discord`. |
 | `DISCORD_PICKS_WEBHOOK_URL` | Optional public picks channel for `run` and `pretip-check`. |
 | `DISCORD_BOT_TOKEN`, `DISCORD_CHANNEL_ID` | Post the private card as a bot instead of the webhook. |

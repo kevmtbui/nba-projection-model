@@ -425,3 +425,21 @@ def test_client_decimal_format_and_http_error(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("ODDS_API_KEY", raising=False)
     with pytest.raises(ValueError):
         OddsClient()
+
+
+def test_rejected_key_falls_back_to_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ODDS_API_KEY", "spent-key")
+    monkeypatch.setenv("ODDS_API_KEY_BACKUP", "backup-key")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.url.params["apiKey"]
+        seen.append(key)
+        return httpx.Response(401) if key == "spent-key" else httpx.Response(200, json=[])
+
+    with httpx.Client(base_url=ODDS_API_BASE_URL, transport=httpx.MockTransport(handler)) as http:
+        client = OddsClient(client=http)
+        client.fetch_snapshot()
+        client.fetch_snapshot()
+
+    assert seen == ["spent-key", "backup-key", "backup-key"]
