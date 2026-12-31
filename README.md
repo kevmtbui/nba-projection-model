@@ -6,6 +6,7 @@ An NBA projection pipeline with a Monte Carlo game simulator, sharp-book consens
 
 - [Architecture](#architecture)
 - [Calibration and risk controls](#calibration-and-risk-controls)
+- [December 2026 results](#december-2026-results-and-known-limitations)
 - [Quickstart](#quickstart-and-setup)
 - [Ingestion](#ingestion)
 - [CLI](#cli)
@@ -67,6 +68,27 @@ Every offer needs positive EV. Further floors depend on the market:
 - **Pre-tip cutoff, fail closed.** A market is dropped when its `commence_time` is missing, or is at or before now plus 2 minutes. Times are compared in UTC, and a naive tip time is read as `America/New_York`.
 - **Historical replay is explicit.** `--allow-stale-clock` turns the cutoff off. Without it, an old snapshot produces no bets.
 - **Late scratches.** `pretip-check` reruns only when a rotation player is newly `Out`: at least 18 projected minutes, or top 6 in usage on the team.
+
+## December 2026 results and known limitations
+
+Paper results for Nov 27 to Dec 29, 2026, on a `$10,000` hypothetical bankroll. There are picks on 28 days.
+
+| Market | Picks | W-L | Profit / loss | Return on stake |
+| --- | --- | --- | --- | --- |
+| Totals | 223 | 138-85 | +$3,065 | +20.4% |
+| Moneyline | 163 | 54-109 | -$727 | -6.4% |
+| Spreads | 61 | 26-35 | -$682 | -16.2% |
+| All | 447 | 218-229 | +$1,655 | +5.4% |
+
+One month does not establish an edge. On the 246 picks with a closing snapshot, the consensus fair probability barely moved between pick and close. `clv_prob` averaged about -1.4 points, almost all of which is the bookmaker margin in the price taken, so read `sharp_move` for market movement. The rules changed during the period, so these results do not describe one fixed model.
+
+The figures below come from a one-off replay of 221 games with the model as of Dec 30, 2026, using history before each game date. The replay script is not in the repository. Some settings were tuned on results from this period, so this is not an out-of-sample test.
+
+- **Home teams are over-rated.** Mean simulated home win probability was 60%; home teams won 50%. The simulated home margin was 2.6 points too high on average. Review `HCA_BASELINE_PER_100`, which was raised to `3.0` on Dec 19, and its `2.5` floor.
+- **Game total ranges held up.** The central 50%, 80%, and 90% ranges contained the final total 53%, 83%, and 93% of the time.
+- **Assists and threes run low.** For players projected 20 or more minutes who played, assists averaged 2.8 projected against 3.3 actual, and threes 1.4 against 1.6. Points (14.2 against 14.1) and rebounds (4.9 against 4.9) were close.
+- **Player point ranges are too narrow.** The 25th to 75th percentile range contained the actual score 39% of the time.
+- **Breakouts are picked up slowly.** In a spot check of star players, those whose scoring jumped this season, such as Barnes and Flagg, were well under-projected. `FORM_PRIOR_GAMES = 40` is a likely cause, not yet tested.
 
 ## Quickstart and setup
 
